@@ -17,6 +17,7 @@ from shimmersense.collectors.linux_wifi import (
     detect_linux_wifi_interface,
 )
 from shimmersense.collectors.windows_wifi import WindowsWifiLinkCollector
+from shimmersense.pinger import ActiveGatewayPingCollector
 from shimmersense.privacy import IdentifierHasher
 from shimmersense.schema import DeviceInfo
 
@@ -68,6 +69,8 @@ def build_platform_collectors(
     thermal_hz: float = 1.0,
     enable_ble: bool = True,
     enable_scan_cache: bool = True,
+    enable_active_ping: bool = False,
+    ping_hz: float = 30.0,
     modalities: set[str] | None = None,
 ) -> list[BaseCollector]:
     """Instantiate all collectors supported on the current OS."""
@@ -120,6 +123,15 @@ def build_platform_collectors(
             BleAdvCollector(
                 device_id=device_id,
                 hasher=hasher,
+            )
+        )
+
+    if enable_active_ping:
+        collectors.append(
+            ActiveGatewayPingCollector(
+                device_id=device_id,
+                hasher=hasher,
+                hz=ping_hz,
             )
         )
 

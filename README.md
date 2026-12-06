@@ -26,9 +26,10 @@ uv run shimmersense profile --duration 12
 uv run shimmersense fingerprint capture --spot desk_center --duration 15
 uv run shimmersense fingerprint match --duration 10
 uv run shimmersense watch --baseline 10 --window 3 --duration 30
-# Single-device stationary 3D map (RF link-graph + opt-in in-memory acoustic/ultrasonic echolocation)
-uv run shimmersense map3d live --duration 10 --with-sonar --output data/room_map3d.html
-uv run shimmersense sonar --ultrasonic-only
+# Single-device stationary 3D map (RF link-graph + 30 Hz active gateway ping + silent 18.5-21.8 kHz ultrasonic echolocation)
+uv run shimmersense map3d live --duration 10 --active-ping --with-sonar --output data/room_map3d.html
+uv run shimmersense ping-probe
+uv run shimmersense sonar   # strictly silent 18.5-21.8 kHz ultrasonic by default
 # Or unlock true 3D RF trilateration by capturing >=3 measured (x,y,z) spots:
 uv run shimmersense map3d capture --spot desk --xyz 0,0,0.85
 uv run shimmersense map3d capture --spot window --xyz 3.0,0,0.90

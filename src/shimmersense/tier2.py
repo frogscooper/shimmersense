@@ -51,6 +51,8 @@ async def _collect_live_buffer(
     scan_cache_hz: float = 1.0,
     thermal_hz: float = 1.0,
     enable_ble: bool = True,
+    enable_active_ping: bool = False,
+    ping_hz: float = 30.0,
     hasher: IdentifierHasher | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], float]:
     hasher = hasher or IdentifierHasher()
@@ -70,6 +72,8 @@ async def _collect_live_buffer(
         thermal_hz=thermal_hz,
         enable_ble=enable_ble,
         enable_scan_cache=True,
+        enable_active_ping=enable_active_ping,
+        ping_hz=ping_hz,
     )
     active = [c for c in collectors if c.probe().available]
     buffers: dict[str, list[dict[str, Any]]] = defaultdict(list)

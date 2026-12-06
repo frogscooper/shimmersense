@@ -83,8 +83,8 @@ def generate_exp_sweep(
     phase = 2.0 * math.pi * f_start_hz * duration_s / k * (np.exp(t * k / duration_s) - 1.0)
     sweep = np.sin(phase)
 
-    # Smooth 5% fade-in/fade-out cosine taper to prevent speaker click transients
-    fade_n = max(16, int(0.05 * n))
+    # Smooth 12% fade-in/fade-out cosine taper to eliminate speaker click transients (critical for silent ultrasound)
+    fade_n = max(32, int(0.12 * n))
     win = np.ones(n, dtype=np.float64)
     ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade_n) / fade_n))
     win[:fade_n] = ramp
@@ -684,26 +684,30 @@ def infer_room_box_from_sonar(
 def run_room_sonar(
     *,
     include_ultrasonic: bool = True,
-    include_broadband: bool = True,
+    include_broadband: bool = False,
     broadband_amplitude: float = 0.14,
     ultrasonic_amplitude: float = 0.35,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
 ) -> RoomSonarReport:
-    """Run opt-in acoustic & ultrasonic echolocation strictly in memory (zero saved audio)."""
+    """Run opt-in acoustic/ultrasonic echolocation strictly in memory (zero saved audio).
+
+    Defaults to strictly inaudible 18.5-21.8 kHz stereo ultrasound so it is completely
+    silent to human ears; pass `include_broadband=True` only if audible sweeps are desired.
+    """
     ambient = measure_ambient_bands(sample_rate=sample_rate)
 
     ultra_res: BandSonarResult | None = None
     if include_ultrasonic:
         ultra_res = _run_band_echolocation(
             band="ultrasonic",
-            f_start_hz=17000.0,
-            f_end_hz=21500.0,
+            f_start_hz=18500.0,
+            f_end_hz=21800.0,
             audible=False,
-            sweep_s=0.12,
-            gap_s=0.08,
-            repeats=5,
+            sweep_s=0.14,
+            gap_s=0.10,
+            repeats=10,
             amplitude=ultrasonic_amplitude,
-            stereo_probe=False,
+            stereo_probe=True,
             sample_rate=sample_rate,
         )
 

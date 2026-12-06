@@ -1009,9 +1009,9 @@ function drawEchogram() {{
   if (!band || !band.echogram_dist_m || !band.echogram_dist_m.length) return;
   const meta = document.getElementById('echoMeta');
   if (meta) {{
-    const u = SCENE.sonar.ultrasonic;
-    const uTxt = u ? `Ultrasonic 17-21.5kHz: ${{u.usable ? u.direct_snr_db + ' dB SNR' : 'rolled off (' + u.direct_snr_db + ' dB)'}}` : '';
-    meta.textContent = `Broadband ${{band.f_start_hz/1000}}-${{band.f_end_hz/1000}}kHz: ${{band.direct_snr_db}} dB SNR · ${{uTxt}}`;
+    const isUltra = band.band === 'ultrasonic';
+    const label = isUltra ? 'Silent Ultrasonic' : 'Broadband';
+    meta.textContent = `${{label}} ${{(band.f_start_hz/1000).toFixed(1)}}-${{(band.f_end_hz/1000).toFixed(1)}} kHz: ${{band.direct_snr_db}} dB SNR`;
   }}
   const rect = ec.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);

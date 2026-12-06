@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from shimmersense.linkgraph import analyze_multiband_attenuation, build_rf_link_graph
+from shimmersense.pinger import classify_lan_link, parse_ping_rtts
 from shimmersense.sonar import (
     SPEED_OF_SOUND_MS,
     analyze_rir_pair,
@@ -122,3 +123,17 @@ def test_rf_link_graph_and_multiband_attenuation() -> None:
     assert mb["inter_unit_isolation_db"] == 24.0
     assert mb["wifi_wall_regimes"]["same_room_los"] == 1
     assert mb["wifi_wall_regimes"]["single_wall_nlos"] == 1
+
+
+def test_ping_parser_and_lan_link_classifier() -> None:
+    sample = (
+        "64 bytes from 192.0.2.1: icmp_seq=1 ttl=64 time=1.37 ms\n"
+        "64 bytes from 192.0.2.1: icmp_seq=2 ttl=64 time=3.65 ms\n"
+        "Reply from 192.0.2.2: bytes=16 time<1ms TTL=64\n"
+    )
+    rtts = parse_ping_rtts(sample)
+    assert rtts == [1.37, 3.65, 1.0]
+    assert classify_lan_link(is_gateway=True, min_ms=1.4, p95_ms=7.0, jitter_ms=2.0) == "gateway"
+    assert classify_lan_link(is_gateway=False, min_ms=0.6, p95_ms=1.2, jitter_ms=0.3) == "wired_ethernet"
+    assert classify_lan_link(is_gateway=False, min_ms=3.2, p95_ms=8.5, jitter_ms=1.9) == "active_wifi"
+    assert classify_lan_link(is_gateway=False, min_ms=4.0, p95_ms=48.0, jitter_ms=15.0) == "powersave_wifi"

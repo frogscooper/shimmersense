@@ -79,7 +79,9 @@ Measured via `uv run shimmersense probe --duration 25 --wifi-hz 25 --survey-hz 2
 2. **Polling above ~15 Hz gives diminishing returns**: `iw dev <iface> station dump` executes in ~1.26 ms, and polling at 15 Hz captures every beacon/RSSI transition with ~3 ms timing jitter.
 3. **Honest negative on `wifi_survey` (`ath11k_pci`)**: Over 25 seconds of normal associated operation, all 99 channel survey entries remained static (`active_time_ms=150`, `active_busy_ms=20` on 5220 MHz, 0 changes). On `ath11k_pci`, `survey dump` refreshes only when a scan dwells on channels—so treat it as a slow background covariate (0.2–0.5 Hz), not a high-rate channel-busy stream.
 4. **Wi-Fi chip temperature moves fast**: `ath11k_hwmon.temp1_c` swung 9 °C (51 °C -> 60 °C) inside 25 seconds. Logging `thermal` alongside `wifi_link` is essential for separating real motion from thermal RSSI drift.
-5. **Ambient BLE mesh is dense and fast**: Unprivileged BlueZ D-Bus (`bleak`) captured **55.6 pkt/s** across **83 unique emitters** (74 repeating >=3x) at 1 dBm quantization.
+5. **Ambient BLE mesh is dense and fast**: Unprivileged BlueZ D-Bus (`bleak`) captured **55.6 pkt/s** across **83 unique emitters** (74 repeating >=3x) at 1 dBm quantization. Across 50+ minutes, most nearby BLE emitters rotate Random Resolvable Private Addresses (RPAs), so cross-hour/cross-day features should combine static-address anchors with rotation-invariant BLE tier profiles.
+6. **Active gateway pinging boosts real Wi-Fi hardware rates 4×–12×**: Sending tiny 16-byte unprivileged ICMP pings to the default gateway at 40 Hz (~0.6 KB/s) boosted `chain_diff_dbm` real update rate from **7.3 Hz -> 28.7 Hz**, `signal_dbm` from **7.0 Hz -> 28.4 Hz**, and `last_ack_signal_dbm` from **0.75 Hz -> 8.80 Hz** (`std = 0.61 dB`, free of beacon-vs-unicast power-switching jitter).
+7. **Opt-in silent ultrasonic echolocation (`18.5–21.8 kHz`)**: Stock stereo speakers + dual-DMIC achieved **81.0 dB direct SNR** strictly in memory (zero raw audio written to disk), resolving physical wall/ceiling/near-object reflections down to centimeter scale with independent dual-mic TDOA + L/R speaker bearing agreement.
 
 ---
 

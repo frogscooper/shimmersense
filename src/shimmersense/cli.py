@@ -17,6 +17,7 @@ from shimmersense.collectors import (
 from shimmersense.evaluate import render_ablation_markdown, run_ablation_suite
 from shimmersense.hub import run_hub, run_streamer
 from shimmersense.linkgraph import analyze_multiband_attenuation, build_rf_link_graph
+from shimmersense.pinger import probe_lan_neighbors
 from shimmersense.privacy import IdentifierHasher
 from shimmersense.probe import render_probe_markdown, run_capability_probe
 from shimmersense.recorder import SessionRecorder
@@ -431,7 +432,10 @@ def _cmd_map3d(args: argparse.Namespace) -> int:
                 duration_s=args.duration,
                 device_id=args.device_id,
                 wifi_interface=args.iface,
+                wifi_hz=30.0 if args.active_ping else 15.0,
                 enable_ble=not args.no_ble,
+                enable_active_ping=args.active_ping,
+                ping_hz=args.ping_hz,
                 hasher=hasher,
             )
         )
@@ -444,11 +448,13 @@ def _cmd_map3d(args: argparse.Namespace) -> int:
         )
         link_graph = build_rf_link_graph(bufs).to_dict()
         multiband = analyze_multiband_attenuation(bufs)
+        if args.active_ping:
+            multiband["lan_neighbors"] = probe_lan_neighbors(hasher=hasher)
         sonar_dict = None
         if args.with_sonar:
             sonar_dict = run_room_sonar(
                 include_ultrasonic=not args.no_ultrasonic,
-                include_broadband=not args.ultrasonic_only,
+                include_broadband=args.audible,
                 broadband_amplitude=args.volume,
             ).to_dict()
         scene = build_spatial3d_scene(
@@ -486,10 +492,16 @@ def _cmd_map3d(args: argparse.Namespace) -> int:
 def _cmd_sonar(args: argparse.Namespace) -> int:
     report = run_room_sonar(
         include_ultrasonic=not args.no_ultrasonic,
-        include_broadband=not args.ultrasonic_only,
+        include_broadband=args.audible,
         broadband_amplitude=args.volume,
     )
     print(json.dumps(report.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_ping_probe(args: argparse.Namespace) -> int:
+    report = probe_lan_neighbors(count_per_host=args.count, interval_s=args.interval)
+    print(json.dumps(report, indent=2))
     return 0
 
 
@@ -654,10 +666,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_m3_live = m3_sub.add_parser("live", help="Capture a live snapshot and render a 3D room/RF map HTML.")
     p_m3_live.add_argument("--spot", default="laptop", help="Receiver label.")
     p_m3_live.add_argument("--duration", type=float, default=10.0, help="RF capture duration in seconds.")
-    p_m3_live.add_argument("--with-sonar", action="store_true", help="Opt-in active acoustic/ultrasonic room echolocation (in-memory only, zero saved audio).")
-    p_m3_live.add_argument("--ultrasonic-only", action="store_true", help="With --with-sonar, skip audible broadband sweep.")
+    p_m3_live.add_argument("--with-sonar", action="store_true", help="Opt-in silent 18.5-21.8 kHz ultrasonic room echolocation (in-memory only, zero saved audio).")
+    p_m3_live.add_argument("--audible", action="store_true", help="With --with-sonar, also include soft audible broadband sweep.")
     p_m3_live.add_argument("--no-ultrasonic", action="store_true", help="With --with-sonar, skip ultrasonic chirp.")
-    p_m3_live.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude 0.05..0.40 (default 0.14).")
+    p_m3_live.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude (when --audible is set).")
+    p_m3_live.add_argument("--active-ping", action="store_true", help="Active 30 Hz gateway ping (4x-12x MIMO/ACK rate boost) + LAN neighbor probe.")
+    p_m3_live.add_argument("--ping-hz", type=float, default=30.0, help="Gateway ping rate when --active-ping is enabled.")
     p_m3_live.add_argument("--output", default="data/room_map3d.html", help="Output interactive HTML path.")
     p_m3_live.add_argument("--output-json", help="Optional path to save scene JSON.")
     p_m3_live.add_argument("--device-id", help="Override device identifier label.")
@@ -680,11 +694,16 @@ def build_parser() -> argparse.ArgumentParser:
     m3_sub.add_parser("list", help="List stored positioned 3D scans.")
     p_m3.set_defaults(func=_cmd_map3d)
 
-    p_sonar = sub.add_parser("sonar", help="Opt-in active acoustic + ultrasonic room echolocation (in-memory only).")
-    p_sonar.add_argument("--ultrasonic-only", action="store_true", help="Skip audible broadband sweep.")
+    p_sonar = sub.add_parser("sonar", help="Opt-in silent 18.5-21.8 kHz ultrasonic room echolocation (in-memory only).")
+    p_sonar.add_argument("--audible", action="store_true", help="Also run soft audible broadband sweep.")
     p_sonar.add_argument("--no-ultrasonic", action="store_true", help="Skip ultrasonic chirp.")
-    p_sonar.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude 0.05..0.40.")
+    p_sonar.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude (when --audible is set).")
     p_sonar.set_defaults(func=_cmd_sonar)
+
+    p_ping = sub.add_parser("ping-probe", help="Probe local gateway and LAN neighbors (wired vs Wi-Fi vs power-save).")
+    p_ping.add_argument("--count", type=int, default=8, help="ICMP pings per LAN host.")
+    p_ping.add_argument("--interval", type=float, default=0.06, help="Seconds between pings.")
+    p_ping.set_defaults(func=_cmd_ping_probe)
 
     return parser
 
