@@ -138,7 +138,7 @@ def test_read_hwmon_snapshot(tmp_path: Path) -> None:
 
     cpu_dir = tmp_path / "hwmon1"
     cpu_dir.mkdir()
-    (cpu_dir / "name").write_text("thinkpad\n", encoding="utf-8")
+    (cpu_dir / "name").write_text("chassis\n", encoding="utf-8")
     (cpu_dir / "temp1_input").write_text("42000\n", encoding="utf-8")
     (cpu_dir / "temp1_label").write_text("CPU\n", encoding="utf-8")
     (cpu_dir / "fan1_input").write_text("2100\n", encoding="utf-8")
@@ -146,5 +146,5 @@ def test_read_hwmon_snapshot(tmp_path: Path) -> None:
     snap = read_hwmon_snapshot(tmp_path)
     assert snap["ath11k_hwmon.temp1_c"] == 49.5
     assert snap["wifi_chip_temp_c"] == 49.5
-    assert snap["thinkpad.cpu_c"] == 42.0
-    assert snap["thinkpad.fan1_rpm"] == 2100
+    assert snap["chassis.cpu_c"] == 42.0
+    assert snap["chassis.fan1_rpm"] == 2100

@@ -24,15 +24,15 @@ Goal: discover and measure everything each consumer device actually exposes with
 Deliverables:
 
 - **Unified event/sample schema**: a clean, device-agnostic log format (e.g., JSONL or Parquet/CSV per stream + a shared `manifest.json`) supporting asynchronous multi-rate modalities (`wifi_link`, `wifi_survey`, `wifi_scan`, `ble_adv`, `barometer`, `magnetometer`, `imu`, `light`, `gnss`, `cellular`, `thermal`, `uwb`, `rtt`) with monotonic + wall-clock timestamps and sync markers.
-- **Linux laptop probe & logger** (`Qualcomm QCNFA765` / `ath11k_pci` on Omarchy):
+- **Linux probe & logger** (unprivileged managed-mode Wi-Fi + BLE + `hwmon`):
   - Poll `iw dev <iface> station dump` (or direct `nl80211`) in unprivileged managed mode: per-chain RSSI (`signal` + chain values), `signal avg`, `beacon signal avg`, `last/avg ack signal`, Tx/Rx bitrate + MCS/NSS/GI/width, retries/fails/beacon counters, `rx duration`.
   - Poll `iw dev <iface> survey dump` at lower cadence for per-channel noise floor and busy/active ratio.
   - Passive BLE advertisement logger via BlueZ D-Bus (hashed device ID, RSSI, Tx power, interval).
-  - Read `hwmon` thermal sensors (including `ath11k_hwmon`) as ambient/drift covariates.
-- **Windows desktop probe & logger** (`MediaTek RZ616` / MT7922, no admin):
+  - Read `hwmon` thermal sensors (including Wi-Fi chip thermistors where exposed) as ambient/drift covariates.
+- **Windows probe & logger** (standard user account, no admin):
   - Poll `WlanQueryInterface` with `wlan_intf_opcode_rssi` (dBm), `wlan_intf_opcode_current_connection` (`ulRxRate`, `ulTxRate`, quality; fallback to `netsh wlan show interfaces` on `ERROR_ACCESS_DENIED`), `wlan_intf_opcode_statistics` (frame/retry/error counters), and `wlan_intf_opcode_channel_number`. No `WlanScan` on the primary clock.
   - Passive BLE advertisement logger via WinRT `BluetoothLEAdvertisementWatcher` (user mode).
-- **Android probe & logger** (`Pixel 10 Pro`):
+- **Android probe & logger**:
   - Connected Wi-Fi telemetry (`ConnectivityManager` / `NetworkCapabilities.getTransportInfo()` -> `WifiInfo` RSSI, Tx/Rx link speeds, frequency, standard) + low-rate multi-AP scan respecting OS throttling.
   - Passive BLE scanner (`BluetoothLeScanner`).
   - Non-RF embedded sensors: barometer, 3-axis magnetometer, resting accelerometer + gyroscope, ambient light/color/proximity, battery/skin thermistors.
@@ -92,7 +92,7 @@ Exit criteria:
 
 ---
 
-## Phase 4: Multi-modal fusion & deep sequence models (RTX 4060)
+## Phase 4: Multi-modal fusion & deep sequence models (local GPU)
 
 Goal: determine how much extra environmental information can be extracted when heterogeneous chips and multiple devices are fused together with temporal sequence models.
 
@@ -119,7 +119,7 @@ Goal: stream live telemetry from one or more stock devices into a local inferenc
 
 Deliverables:
 
-- Lightweight local collector/aggregator (e.g., local UDP/WebSocket/HTTP stream on the LAN from Windows desktop, Linux laptop, and Pixel to a single receiver).
+- Lightweight local collector/aggregator (e.g., local UDP/WebSocket/HTTP stream on the LAN from Windows, Linux, and Android devices to a single receiver).
 - Live console or local web dashboard showing:
   - Current inferred state (occupancy, activity, confidence) and recent discrete event feed (door/light/entry/exit).
   - Live per-sensor traces, effective sample rates, and sensor-dropout resilience (gracefully degrades when the phone leaves the room).
@@ -141,8 +141,8 @@ Probes (independent, tackle in order of expected yield):
 1. **Cross-modal self-supervision**: use high-precision physical events (barometer door pulse, light switch, IMU footsteps) to automatically mine and label RF transitions across days, reducing manual labeling effort and testing whether self-supervised RF representations generalize better across days.
 2. **Multi-AP Wi-Fi + BLE spatial mapping**: test whether combining slow multi-AP scans with fast stationary BLE RSSI vectors resolves room zones or trajectories.
 3. **Wi-Fi RTT (802.11mc / 802.11az) & Wi-Fi Aware ranging**: check AP/peer responder support first; if supported, measure whether ranging + range variance improves presence, zone, or sitting-vs-empty accuracy on held-out days.
-4. **UWB ranging & multipath jitter (Pixel 10 Pro)**: if a second UWB device or tag is available, evaluate centimeter-level range/azimuth/elevation stability as a room-disturbance sensor.
-5. **BLE Channel Sounding**: probe Bluetooth 6.0 Channel Sounding support on Pixel 10 Pro when paired with a supported peer.
+4. **UWB ranging & multipath jitter (Android)**: if a second UWB device or tag is available, evaluate centimeter-level range/azimuth/elevation stability as a room-disturbance sensor.
+5. **BLE Channel Sounding**: probe Bluetooth 6.0 Channel Sounding support on capable Android hardware when paired with a supported peer.
 6. **People count (0 / 1 / 2+)**: evaluate whether multi-device RF + vibration + ambient cues can separate single vs. multiple occupants on held-out days.
 7. **Optional privacy-bounded acoustic/ultrasonic probe**: strictly opt-in; test whether inaudible 18–22 kHz ultrasonic Doppler or feature-only ambient bandpower (zero raw audio written to disk) fills the gap for fine motion or sitting-still detection.
 

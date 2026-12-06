@@ -18,7 +18,7 @@ SAMPLE_NETSH = """\
 There is 1 interface on the system:
 
     Name                   : Wi-Fi
-    Description            : RZ616 Wi-Fi 6E 160MHz
+    Description            : Generic Wi-Fi 6E Adapter
     GUID                   : 11111111-2222-3333-4444-555555555555
     Physical address       : 02:00:00:00:00:02
     Interface type         : Primary

@@ -38,9 +38,9 @@ Every JSONL line across all devices and modalities uses the same envelope:
 
 ---
 
-## 1. Linux Laptop — Qualcomm QCNFA765 (`ath11k_pci`) on Omarchy
+## 1. Linux Host — 2x2 MIMO Wi-Fi 6E (`ath11k_pci`)
 
-Measured via `uv run shimmersense probe --duration 25 --wifi-hz 25 --survey-hz 2 --thermal-hz 2` on `Linux-7.2.15-4-omarchy-x86_64`, associated on 5 GHz (`5220 MHz`, 80 MHz channel width, 2x2 MIMO HE).
+Measured via `uv run shimmersense probe --duration 25 --wifi-hz 25 --survey-hz 2 --thermal-hz 2` on Linux (`x86_64`), associated on 5 GHz (`5220 MHz`, 80 MHz channel width, 2x2 MIMO HE).
 
 - **Privilege required**: unprivileged (zero `sudo`, stays associated to Wi-Fi throughout).
 - **Total Python CPU overhead** (all 5 collectors running concurrently at high probe rates): **4.53%** (1.13 s CPU over 25.01 s wall).
@@ -53,7 +53,7 @@ Measured via `uv run shimmersense probe --duration 25 --wifi-hz 25 --survey-hz 2
 | `wifi_link` | `linux_iw_station_dump` | unprivileged | 25.00 | 24.99 | **5.4–6.0 Hz** (RSSI / chains); **9.7 Hz** (beacons); **11.6–11.8 Hz** (rx stats) | 1 dBm (RSSI), 1 MCS | **10–15 Hz** |
 | `wifi_survey` | `linux_iw_survey_dump` | unprivileged | 2.00 | 2.00 | **0.0 Hz** during idle associated link (updates only on scans) | 1 dBm / 1 ms | **0.2–0.5 Hz** |
 | `wifi_scan` | `linux_iw_scan_dump_cached` | unprivileged | 0.50 | 0.52 | Cached kernel BSS table (17–19 neighbor APs, zero active scan disruption) | 1 dBm | **0.1–0.2 Hz** |
-| `thermal` | `linux_sysfs_hwmon` | unprivileged | 2.00 | 2.00 | **0.32 Hz** (`ath11k_hwmon` Wi-Fi die), **0.96 Hz** (`k10temp`) | 1.0 °C (`ath11k`), 0.125 °C (`k10temp`) | **1.0 Hz** |
+| `thermal` | `linux_sysfs_hwmon` | unprivileged | 2.00 | 2.00 | **0.32 Hz** (Wi-Fi die thermistor), **0.96 Hz** (CPU thermistor) | 1.0 °C (Wi-Fi), 0.125 °C (CPU) | **1.0 Hz** |
 | `ble_adv` | `bleak_bluez_dbus` | unprivileged | event | **55.58 pkt/s** | **0.46 Hz** median / **3.75 Hz** max per emitter across **83 unique emitters** (74 repeated >=3x) | 1.0 dBm | **event-driven** |
 
 ### Key `wifi_link` Field Measurements (`ath11k_pci`, 25 s @ 25 Hz)
@@ -83,26 +83,26 @@ Measured via `uv run shimmersense probe --duration 25 --wifi-hz 25 --survey-hz 2
 
 ---
 
-## 2. Windows Desktop — MediaTek RZ616 (MT7922, no admin)
+## 2. Windows Host (no admin)
 
-**Status**: Collector implemented (`shimmersense.collectors.windows_wifi` using `ctypes` + `wlanapi.dll` with automatic `netsh` fallback + `bleak` WinRT BLE watcher); awaiting live probe run on the Windows desktop.
+**Status**: Collector implemented (`shimmersense.collectors.windows_wifi` using `ctypes` + `wlanapi.dll` with automatic `netsh` fallback + `bleak` WinRT BLE watcher); awaiting live probe run on Windows.
 
-To run the capability & timing study on the Windows desktop (no administrator account required):
+To run the capability & timing study on Windows (no administrator account required):
 
 ```powershell
 uv sync
 uv run shimmersense info
-uv run shimmersense probe --duration 25 --wifi-hz 25 --output-json data/probes/windows_desktop_probe.json --output-md data/probes/windows_desktop_probe.md
+uv run shimmersense probe --duration 25 --wifi-hz 25 --output-json data/probes/windows_probe.json --output-md data/probes/windows_probe.md
 ```
 
 Copy the resulting sanitized Markdown summary into this section once measured, noting:
 - Effective update rate of `wlan_intf_opcode_rssi` (dBm) vs. poll rate
 - Whether `wlan_intf_opcode_current_connection` succeeds or falls back to `netsh` (`ERROR_ACCESS_DENIED`)
-- Whether `wlan_intf_opcode_statistics` exposes live MAC/PHY retry & FCS error counters unprivileged on MT7922
+- Whether `wlan_intf_opcode_statistics` exposes live MAC/PHY retry & FCS error counters unprivileged
 - WinRT `BluetoothLEAdvertisementWatcher` packet rate and unique emitter count
 
 ---
 
-## 3. Android — Pixel 10 Pro
+## 3. Android Host
 
 **Status**: Planned next within Phase 1 (Kotlin app writing the exact same `v1.0` JSONL + `manifest.json` format for `wifi_link`, `wifi_scan`, `ble_adv`, `barometer`, `magnetometer`, `imu`, `light`, `gnss`, `cellular`, `thermal`, plus one-time capability checks for Wi-Fi RTT, UWB, and BLE Channel Sounding).
