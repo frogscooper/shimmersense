@@ -228,5 +228,7 @@ __marimo__/
 # Session logs and labeled captures. Keep these out until we decide what to publish.
 data/raw/
 data/sessions/
+data/probes/
+.shimmersense_salt
 *.pcap
 *.pcapng

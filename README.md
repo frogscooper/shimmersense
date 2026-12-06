@@ -6,7 +6,19 @@ No custom SDRs, no ESP32 CSI boards, no cameras, and no admin/root hacks require
 
 ## Status
 
-Planning. This repository currently holds the project scope, hardware inventory, and phase plan. No logger code is committed yet.
+**Phase 1 in progress.** The unified `v1.0` telemetry schema, privacy-by-design identifier hashing, Linux (`iw` + BlueZ + `hwmon`) and Windows (`wlanapi.dll` + WinRT BLE) collectors, capability/rate probe, session recorder, and session validator are implemented and tested. Initial Linux capability and effective-rate measurements are documented in [docs/CAPABILITIES.md](docs/CAPABILITIES.md); Windows probe measurements and the Android logger are next.
+
+## Quickstart (Linux & Windows, unprivileged)
+
+```bash
+uv sync
+uv run shimmersense info
+uv run shimmersense probe --duration 25 --wifi-hz 25
+uv run shimmersense record --duration 120 --room office --label empty
+uv run shimmersense validate data/sessions/<session_id>
+```
+
+All MAC addresses, BSSIDs, BLE device addresses, SSIDs, and hostnames are HMAC-SHA256 hashed locally using a salt outside the repository (`~/.config/shimmersense/salt` or `SHIMMERSENSE_SALT`). Run `uv run shimmersense salt-id` to confirm multiple devices share the same local salt without printing it.
 
 ## Core idea
 
@@ -40,27 +52,20 @@ Targets are tiered by physical feasibility. Every claim must earn its place on h
 - **Fine motion / ranging**: only where hardware actually supports richer channels (per-chain MIMO RSSI, Wi-Fi RTT 802.11mc/az, UWB ranging, BLE Channel Sounding, or opt-in ultrasonic sonar)—tested directly and documented negatively if unsupported.
 - **Per-chip information accounting**: quantifying the actual marginal information gain (cross-day F1 / mutual information) contributed by each radio and sensor.
 
-## Hardware on hand
-
-- **Linux laptop (Omarchy)**: Qualcomm QCNFA765 Wi-Fi 6E (`ath11k_pci`, 2x2 MIMO, 2.4/5/6 GHz) + integrated Qualcomm Bluetooth controller + `hwmon` thermal sensors (including `ath11k_hwmon`). Note: `ath11k_pci` on this card does not expose monitor mode, making stock managed-mode telemetry the primary path.
-- **Windows desktop (no admin rights)**: MediaTek RZ616 (MT7922) Wi-Fi 6E + Bluetooth, associated on 5 GHz.
-- **Pixel 10 Pro**: Wi-Fi (including RTT probe), BLE (including Channel Sounding probe), UWB, Cellular, raw GNSS, barometer, magnetometer, accelerometer/gyroscope, ambient light/color/proximity, thermal sensors.
-- **RTX 4060**: local model training and multimodal experiments.
-
 ## Signals consumer chips actually expose
 
 ### 1. Wi-Fi (primary RF channel)
 
-- **Linux (`iw` / `nl80211`, verified unprivileged in managed mode on QCNFA765)**:
-  - `iw dev <iface> station dump` exposes far more than scalar RSSI: **per-antenna (2-chain) RSSI**, average signal, beacon signal average, last/average ACK signal, full Tx/Rx PHY modulation (`HE-MCS`, `HE-NSS`, `HE-GI`, `HE-DCM`, channel width, bitrate), retry/fail/beacon/rx-duration counters, and inactive time—all without root and while staying associated.
-  - `iw dev <iface> survey dump` exposes per-channel noise floor (dBm) and active/busy time across 2.4, 5, and 6 GHz—useful both as an RF occupancy signal and as a confounding-traffic covariate.
+- **Linux (`iw` / `nl80211`, unprivileged managed mode)**:
+  - `iw dev <iface> station dump` exposes far more than scalar RSSI: **per-antenna MIMO chain RSSI** (where supported by the driver), average signal, beacon signal average, last/average ACK signal, full Tx/Rx PHY modulation (`HE-MCS`, `HE-NSS`, `HE-GI`, `HE-DCM`, channel width, bitrate), retry/fail/beacon/rx-duration counters, and inactive time—all without root and while staying associated.
+  - `iw dev <iface> survey dump` exposes per-channel noise floor (dBm) and active/busy time across 2.4, 5, and 6 GHz—useful both as an RF occupancy signal and as a confounding-traffic covariate (update cadence depends on the driver).
 - **Windows (`wlanapi.h`, no admin rights)**:
   - `WlanQueryInterface` with `wlan_intf_opcode_rssi` returns connected-AP RSSI in dBm using `WLAN_READ_ACCESS` (no administrator account, not location-restricted).
   - `wlan_intf_opcode_current_connection` returns `ulRxRate`, `ulTxRate`, and signal quality; may return `ERROR_ACCESS_DENIED` without Windows precise location consent, in which case `netsh wlan show interfaces` serves as a fallback for rates (with Signal reported as 0–100 quality).
-  - `wlan_intf_opcode_statistics` (`WLAN_STATISTICS`) exposes MAC/PHY frame, retry, and error counters (verify privilege behavior on the desktop).
+  - `wlan_intf_opcode_statistics` (`WLAN_STATISTICS`) exposes MAC/PHY frame, retry, and error counters (driver- and privilege-dependent).
   - `wlan_intf_opcode_channel_number` tracks channel changes.
   - Do not call `WlanScan` to refresh connected-AP RSSI; frequent scans disrupt the active link. Measure the driver's real update rate rather than assuming poll rate equals sample rate.
-- **Android (Pixel 10 Pro)**:
+- **Android**:
   - Connected-link telemetry via `ConnectivityManager` / `NetworkCapabilities.getTransportInfo()` (`WifiInfo` on API 31+): `getRssi()`, `getTxLinkSpeedMbps()`, `getRxLinkSpeedMbps()`, `getFrequency()`, `getWifiStandard()`.
   - Multi-AP ambient scan (`WifiManager.getScanResults()`): respects Android scan throttling (4 scans / 2 min foreground) and is treated as a slow spatial-context channel, never the primary high-rate clock.
   - **Stretch — Wi-Fi RTT (802.11mc / 802.11az)**: `WifiRttManager` ranging if the AP (or a Wi-Fi Aware peer) advertises responder support (`ScanResult.is80211mcResponder()`). Check first; document and stop if unsupported.
@@ -68,12 +73,12 @@ Targets are tiered by physical feasibility. Every claim must earn its place on h
 ### 2. Bluetooth / BLE (ambient 2.4 GHz RF mesh)
 
 - Nearly every room already contains stationary BLE transmitters (TVs, speakers, smart plugs, wearables, peripherals). Passive BLE advertisement scanning turns those transmitters into free extra 2.4 GHz radio paths crossing the room at different angles from the Wi-Fi router.
-- **Linux**: BlueZ D-Bus passive scan (RSSI, advertising address/type, Tx power when present).
+- **Linux**: BlueZ D-Bus scan (RSSI, advertising address/type, Tx power when present).
 - **Windows**: WinRT `BluetoothLEAdvertisementWatcher` (works in user mode without admin).
 - **Android**: `BluetoothLeScanner` with low-latency scan mode (foreground/session-scoped).
-- **Stretch**: BLE Channel Sounding (Bluetooth 6.0) probe on Pixel 10 Pro if supported with a compatible peer.
+- **Stretch**: BLE Channel Sounding (Bluetooth 6.0) probe on supported phones with a compatible peer.
 
-### 3. Other phone RF radios (Pixel 10 Pro)
+### 3. Other phone RF radios (Android)
 
 - **UWB (`android.uwb` / `androidx.core.uwb`)**: centimeter-scale distance, azimuth, and elevation to compatible UWB peers/tags, plus multipath-induced jitter. Stock Android does not expose raw CIR; test what peer/tag ranging adds if hardware is available.
 - **GNSS raw measurements (`GnssMeasurements` / `GnssStatus`)**: per-satellite $C/N_0$, elevation, azimuth, and multipath indicators. Strong signal for indoor vs. outdoor, sky-view geometry, and window/wall shadowing.
@@ -81,17 +86,17 @@ Targets are tiered by physical feasibility. Every claim must earn its place on h
 
 ### 4. Non-RF embedded chips (physical & environmental context)
 
-- **Barometer (Pixel)**: sub-millibar pressure pulses reliably catch doors opening/closing, HVAC cycling, window drafts, and elevation changes.
-- **Magnetometer (Pixel)**: 3-axis magnetic field detects metallic doors/furniture moving, appliance/motor currents, 50/60 Hz AC hum, and provides spatial magnetic fingerprints.
-- **Resting IMU — Accelerometer & Gyroscope (Pixel / laptops if present)**: when stationary on a desk or floor, high-rate MEMS accelerometers capture structural vibrations—footsteps, typing, door slams, and fan/compressor harmonics.
-- **Ambient Light, Color Spectrum, & Proximity (Pixel)**: lux and color temperature distinguish daylight vs. artificial lighting, light switches, and shadows cast by people passing a window or lamp.
-- **Thermal / `hwmon` sensors (Linux, Windows, Pixel)**: ambient/chassis drift and HVAC cycles—and critical covariates for compensating slow temperature-induced RSSI drift (e.g., `ath11k_hwmon`).
+- **Barometer (phone)**: sub-millibar pressure pulses reliably catch doors opening/closing, HVAC cycling, window drafts, and elevation changes.
+- **Magnetometer (phone)**: 3-axis magnetic field detects metallic doors/furniture moving, appliance/motor currents, 50/60 Hz AC hum, and provides spatial magnetic fingerprints.
+- **Resting IMU — Accelerometer & Gyroscope (phone / laptops if present)**: when stationary on a desk or floor, high-rate MEMS accelerometers capture structural vibrations—footsteps, typing, door slams, and fan/compressor harmonics.
+- **Ambient Light, Color Spectrum, & Proximity (phone)**: lux and color temperature distinguish daylight vs. artificial lighting, light switches, and shadows cast by people passing a window or lamp.
+- **Thermal / `hwmon` sensors (Linux, Windows, Android)**: ambient/chassis drift and HVAC cycles—and critical covariates for compensating slow temperature-induced RSSI drift.
 - **Acoustic / Ultrasonic (strictly opt-in, privacy-bounded)**: passive ambient noise-floor/bandpower or active 18–22 kHz ultrasonic Doppler sonar using stock speakers/mics. Disabled by default; if ever explored in a later phase, only low-dimensional features are computed in-memory—never raw audio storage.
 
 ## Multi-device fusion as the force multiplier
 
-A single device reading one scalar RSSI is noisy and ambiguous. Three stock devices running together (desktop + laptop + phone) create:
-- Multiple spatially separated Wi-Fi paths to the router (including 2-chain MIMO RSSI on the Linux laptop).
+A single device reading one scalar RSSI is noisy and ambiguous. Multiple stock devices running together (e.g., desktop + laptop + phone) create:
+- Multiple spatially separated Wi-Fi paths to the router (including per-chain MIMO RSSI where supported).
 - Overlapping passive BLE paths to stationary devices around the room.
 - Complementary physical channels (pressure + magnetic + vibration + light + GNSS) that resolve ambiguities RF alone cannot—and can cross-check each other across days.
 

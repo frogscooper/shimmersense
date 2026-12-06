@@ -1,6 +1,6 @@
 # Shimmersense Roadmap
 
-Status: planning. No logger code is in the repo yet.
+Status: Phase 1 in progress (unified schema, Linux & Windows collectors, probe/recorder/validator CLI, and Linux laptop timing study complete in [docs/CAPABILITIES.md](docs/CAPABILITIES.md); Windows desktop live probe & Android logger remaining to exit Phase 1).
 
 Work through the phases in order. A phase is done only when its exit criteria are met, not when code merely exists. Numeric targets (minutes of data, window lengths, accuracies) are starting points to be calibrated after Phase 1 measures real per-chip update rates.
 

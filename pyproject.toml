@@ -1,0 +1,31 @@
+[project]
+name = "shimmersense"
+version = "0.1.0"
+description = "Multi-modal environmental sensing from stock consumer device radios and embedded sensors."
+authors = [
+    { name = "frogscooper", email = "frogscooper@posteo.no" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "bleak>=0.22.0",
+]
+
+[project.scripts]
+shimmersense = "shimmersense.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
