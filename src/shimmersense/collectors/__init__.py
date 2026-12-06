@@ -8,6 +8,7 @@ import sys
 
 from shimmersense.collectors.base import BaseCollector, CapabilityProbeResult
 from shimmersense.collectors.ble import BleAdvCollector
+from shimmersense.collectors.linux_nl80211 import LinuxNl80211WifiCollector
 from shimmersense.collectors.linux_thermal import LinuxThermalCollector
 from shimmersense.collectors.linux_wifi import (
     LinuxWifiLinkCollector,
@@ -77,14 +78,24 @@ def build_platform_collectors(
     collectors: list[BaseCollector] = []
 
     if sys.platform.startswith("linux"):
-        collectors.append(
-            LinuxWifiLinkCollector(
+        # Prefer zero-fork direct nl80211 netlink socket for high-rate polling (>=25 Hz);
+        # falls back cleanly to `iw` subprocess collector if netlink is unavailable.
+        wifi_col: BaseCollector = LinuxWifiLinkCollector(
+            device_id=device_id,
+            hasher=hasher,
+            interface=wifi_interface,
+            hz=wifi_hz,
+        )
+        if wifi_hz >= 25.0:
+            nl_col = LinuxNl80211WifiCollector(
                 device_id=device_id,
                 hasher=hasher,
                 interface=wifi_interface,
                 hz=wifi_hz,
             )
-        )
+            if nl_col.probe().available:
+                wifi_col = nl_col
+        collectors.append(wifi_col)
         collectors.append(
             LinuxWifiSurveyCollector(
                 device_id=device_id,

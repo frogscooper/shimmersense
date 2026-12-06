@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -281,6 +282,22 @@ class ActiveGatewayPingCollector(BaseCollector):
             stderr=asyncio.subprocess.DEVNULL,
         )
         assert proc.stdout is not None
+
+        # Companion tiny 8-byte UDP pulse stream to gateway port 9 (discard) drives
+        # hardware 802.11 MAC ACK updates (`last_ack_signal_dbm`) alongside ICMP RX frames.
+        async def _udp_ack_pulser() -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                while not stop_event.is_set():
+                    try:
+                        sock.sendto(b"shmr0001", (self.target_host, 9))
+                    except OSError:
+                        pass
+                    await asyncio.sleep(interval_s)
+            finally:
+                sock.close()
+
+        udp_task = asyncio.create_task(_udp_ack_pulser())
         try:
             while not stop_event.is_set():
                 try:
@@ -305,6 +322,8 @@ class ActiveGatewayPingCollector(BaseCollector):
             if on_error is not None:
                 on_error(self.modality, exc)
         finally:
+            udp_task.cancel()
+            await asyncio.gather(udp_task, return_exceptions=True)
             proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)

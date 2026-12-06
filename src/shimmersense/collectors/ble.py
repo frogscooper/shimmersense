@@ -28,6 +28,39 @@ def _bleak_available() -> bool:
     return True
 
 
+def classify_ble_address_stability(
+    raw_address: str | None,
+    address_type: str | None,
+) -> tuple[str, bool]:
+    """Classify BLE address per Bluetooth Core Spec Vol 6 Part B §1.3.2 BEFORE hashing.
+
+    Returns `(subtype, is_static)`:
+    - `public` -> permanent non-rotating IEEE address (`is_static=True`)
+    - `random_static` (top 2 bits == 11, first hex nibble C-F) -> non-rotating (`is_static=True`)
+    - `rpa` (top 2 bits == 01, first hex nibble 4-7) -> rotates every ~15 min (`is_static=False`)
+    - `nrpa` (top 2 bits == 00, first hex nibble 0-3) -> non-resolvable rotating (`is_static=False`)
+    """
+    atype = (address_type or "").strip().lower()
+    if atype == "public":
+        return "public", True
+    if raw_address:
+        cleaned = raw_address.strip().lower().replace("-", ":")
+        if len(cleaned) >= 2:
+            try:
+                first_byte = int(cleaned[:2], 16)
+                top2 = (first_byte >> 6) & 0x03
+                if atype == "random" or not atype:
+                    if top2 == 0b11:
+                        return "random_static", True
+                    if top2 == 0b01:
+                        return "rpa", False
+                    if top2 == 0b00:
+                        return "nrpa", False
+            except ValueError:
+                pass
+    return (atype or "unknown"), False
+
+
 class BleAdvCollector(BaseCollector):
     """Event-driven BLE advertisement RSSI collector."""
 
@@ -88,8 +121,19 @@ class BleAdvCollector(BaseCollector):
                 svc_uuids = getattr(adv_data, "service_uuids", None) or []
                 svc_data = getattr(adv_data, "service_data", None) or {}
 
+                raw_addr = getattr(device, "address", None)
+                details = getattr(device, "details", None)
+                raw_atype = None
+                if isinstance(details, dict):
+                    props = details.get("props")
+                    if isinstance(props, dict):
+                        raw_atype = props.get("AddressType")
+                addr_subtype, is_static = classify_ble_address_stability(raw_addr, raw_atype)
+
                 payload: dict[str, Any] = {
-                    "addr_hash": self.hasher.hash_ble_addr(getattr(device, "address", None)),
+                    "addr_hash": self.hasher.hash_ble_addr(raw_addr),
+                    "address_type": addr_subtype,
+                    "is_static_address": is_static,
                     "rssi_dbm": int(rssi) if rssi is not None else None,
                     "tx_power_dbm": int(tx_power) if tx_power is not None else None,
                     "name_hash": self.hasher.hash_name(local_name),

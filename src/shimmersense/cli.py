@@ -90,6 +90,8 @@ def _cmd_probe(args: argparse.Namespace) -> int:
             thermal_hz=args.thermal_hz,
             enable_ble=not args.no_ble,
             enable_scan_cache=not args.no_scan_cache,
+            enable_active_ping=args.active_ping,
+            ping_hz=args.ping_hz,
             modalities=_parse_modalities(args.modalities),
         )
     )
@@ -547,6 +549,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--thermal-hz", type=float, default=2.0, help="Thermal hwmon poll rate (Hz).")
     p_probe.add_argument("--no-ble", action="store_true", help="Disable BLE advertisement collector.")
     p_probe.add_argument("--no-scan-cache", action="store_true", help="Disable cached Wi-Fi scan collector.")
+    p_probe.add_argument("--active-ping", action="store_true", help="Enable active gateway ICMP+UDP probing to boost MIMO/ACK update rates.")
+    p_probe.add_argument("--ping-hz", type=float, default=40.0, help="Active gateway probe rate (Hz).")
     p_probe.add_argument("--modalities", help="Comma-separated subset of modalities to probe.")
     p_probe.add_argument("--output-json", help="Optional path to save JSON probe report.")
     p_probe.add_argument("--output-md", help="Optional path to save Markdown probe report.")

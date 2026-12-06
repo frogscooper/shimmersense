@@ -196,6 +196,8 @@ async def run_capability_probe(
     thermal_hz: float = 2.0,
     enable_ble: bool = True,
     enable_scan_cache: bool = True,
+    enable_active_ping: bool = False,
+    ping_hz: float = 40.0,
     modalities: set[str] | None = None,
     hasher: IdentifierHasher | None = None,
 ) -> HostProbeReport:
@@ -217,6 +219,8 @@ async def run_capability_probe(
         thermal_hz=thermal_hz,
         enable_ble=enable_ble,
         enable_scan_cache=enable_scan_cache,
+        enable_active_ping=enable_active_ping,
+        ping_hz=ping_hz,
         modalities=modalities,
     )
 

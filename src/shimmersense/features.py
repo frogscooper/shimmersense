@@ -28,6 +28,7 @@ from shimmersense.events import (
     goertzel_power,
 )
 from shimmersense.schema import SessionManifest, iter_jsonl
+from shimmersense.wireless_v2 import summarize_wireless_v2
 
 
 @dataclass
@@ -302,6 +303,9 @@ def extract_wifi_window_features(
             v1 = last_d.get(raw_key)
             if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and v1 >= v0:
                 feats[feat_key] = round((v1 - v0) / window_s, 4)
+
+    # Wireless v2: bimodal beacon/unicast declustering + 0.15-8 Hz Fresnel cadence spectrum
+    feats.update(summarize_wireless_v2(wifi_records))
 
     # Baseline-normalized shift & z-score features (when baseline calibration is supplied)
     if baseline is not None:
