@@ -15,6 +15,8 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
+import android.util.Log
 import android.util.Size
 import org.json.JSONObject
 import java.io.File
@@ -43,9 +45,14 @@ data class LightCheckMetrics(
     val width: Int,
     val height: Int,
     val blackLevel: Double,
+    val whiteLevel: Double,
     val centerMedian: Double,
     val maxBorderExcess: Double,
     val worstBorder: String,
+    val topExcess: Double,
+    val bottomExcess: Double,
+    val leftExcess: Double,
+    val rightExcess: Double,
     val readNoiseStd: Double,
 )
 
@@ -102,13 +109,18 @@ class MuonHunter(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private var isRawMode = true
     private var imgWidth = 0
     private var imgHeight = 0
     private var sensorBlackLevel = 64.0
+    private var sensorWhiteLevel = 1023.0
+    private var rawBitScale = 1.0
     private var chosenIso = 3200
     private var chosenExposureNs = 450_000_000L
+    private var requestedIso = 3200
+    private var requestedExposureMs = 450L
 
     private var rawScratch: ShortArray? = null
     private var yuvScratch: ByteArray? = null
@@ -117,6 +129,7 @@ class MuonHunter(
     private var running = false
     private var phase = MuonPhase.IDLE
     private var startTimeMs = 0L
+    private var startedUtc = ""
     private var verifyFrames = 0
     private var calibFrames = 0
     private var framesScanned = 0
@@ -139,14 +152,19 @@ class MuonHunter(
     private var latestHit: MuonHit? = null
     private var hitsDir: File? = null
     private var logFile: File? = null
+    private var statusFile: File? = null
 
     val isRunning: Boolean
         get() = running
 
-    fun start(countdownSec: Int = 5) {
+    fun start(countdownSec: Int = 5, targetIso: Int = 3200, targetExposureMs: Long = 450L) {
         if (running) return
         running = true
+        requestedIso = targetIso
+        requestedExposureMs = targetExposureMs
         phase = MuonPhase.COUNTDOWN
+        startTimeMs = 0L
+        startedUtc = utcNowIso()
         verifyFrames = 0
         calibFrames = 0
         framesScanned = 0
@@ -165,7 +183,19 @@ class MuonHunter(
         val base = context.getExternalFilesDir("muon_hits") ?: File(context.filesDir, "muon_hits")
         val sessionName = "hunt_${System.currentTimeMillis()}"
         hitsDir = File(base, sessionName).apply { mkdirs() }
-        logFile = File(hitsDir, "muon_hits.jsonl")
+        logFile = File(hitsDir, "muon_hits.jsonl").apply { if (!exists()) createNewFile() }
+        statusFile = File(hitsDir, "session_status.json")
+        Log.i(TAG, "START session=$sessionName dir=${hitsDir?.absolutePath} countdownSec=$countdownSec")
+
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "shimmersense:MuonHunter").apply {
+                setReferenceCounted(false)
+                acquire(2 * 60 * 60 * 1000L) // 2-hour safety timeout
+            }
+        } catch (exc: Exception) {
+            Log.w(TAG, "WakeLock acquire failed: ${exc.message}")
+        }
 
         bgThread = HandlerThread("MuonCameraBg").also { it.start() }
         bgHandler = Handler(bgThread!!.looper)
@@ -192,6 +222,7 @@ class MuonHunter(
     }
 
     fun stop() {
+        val elapsed = computeElapsedSeconds()
         running = false
         val h = bgHandler
         if (h != null) {
@@ -204,8 +235,26 @@ class MuonHunter(
         } else {
             closeCameraInternal()
         }
+        releaseWakeLock()
         phase = MuonPhase.IDLE
-        emitStatus(MuonPhase.IDLE, "Stopped. Scanned $framesScanned frames, found $hitCounter hits.")
+        writeStatusFile(MuonPhase.IDLE, elapsed)
+        Log.i(
+            TAG,
+            "STOP elapsed=${elapsed}s frames=$framesScanned rejected=$lightRejectedFrames " +
+                "hotPx=${hotPixelMask.size} hits=$hitCounter (tracks=$trackCount worms=$wormCount spots=$spotCount) " +
+                "dir=${hitsDir?.name}"
+        )
+        emitStatus(MuonPhase.IDLE, "Stopped. Scanned $framesScanned frames, found $hitCounter hits.", elapsedOverride = elapsed)
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
     private fun closeCameraInternal() {
@@ -296,7 +345,7 @@ class MuonHunter(
         imgWidth = chosenSize.width
         imgHeight = chosenSize.height
 
-        // Read hardware black level pattern for RAW mode
+        // Read hardware black & white levels for RAW mode (handles 10-bit, 12-bit, 14-bit sensors)
         sensorBlackLevel = if (isRawMode) {
             val blp = chosenChars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
             if (blp != null) {
@@ -307,16 +356,22 @@ class MuonHunter(
         } else {
             16.0
         }
+        sensorWhiteLevel = if (isRawMode) {
+            (chosenChars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toDouble()
+        } else {
+            255.0
+        }
+        rawBitScale = if (isRawMode) max(1.0, sensorWhiteLevel / 1023.0) else 1.0
 
         val isoRange = chosenChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         chosenIso = if (isoRange != null) {
-            min(isoRange.upper, max(isoRange.lower, 3200))
+            min(isoRange.upper, max(isoRange.lower, requestedIso))
         } else {
             1600
         }
         val expRange = chosenChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         chosenExposureNs = if (expRange != null) {
-            min(expRange.upper, max(expRange.lower, 450_000_000L))
+            min(expRange.upper, max(expRange.lower, requestedExposureMs * 1_000_000L))
         } else {
             350_000_000L
         }
@@ -498,24 +553,28 @@ class MuonHunter(
             return list[list.size / 2].toDouble()
         }
 
+        val topEx = medOf(topVals) - med
+        val botEx = medOf(botVals) - med
+        val leftEx = medOf(leftVals) - med
+        val rightEx = medOf(rightVals) - med
         val borders = listOf(
-            "top" to (medOf(topVals) - med),
-            "bottom" to (medOf(botVals) - med),
-            "left" to (medOf(leftVals) - med),
-            "right" to (medOf(rightVals) - med),
+            "top" to topEx,
+            "bottom" to botEx,
+            "left" to leftEx,
+            "right" to rightEx,
         )
         val worst = borders.maxByOrNull { it.second } ?: ("none" to 0.0)
 
-        val maxAllowedExcess = if (isRawMode) 22.0 else 10.0
-        val maxAllowedEdge = if (isRawMode) 12.0 else 6.0
-        val maxAllowedNoise = if (isRawMode) 55.0 else 18.0
+        val maxAllowedExcess = if (isRawMode) 22.0 * rawBitScale else 10.0
+        val maxAllowedEdge = if (isRawMode) 12.0 * rawBitScale else 6.0
+        val maxAllowedNoise = if (isRawMode) 55.0 * rawBitScale else 18.0
         val excessAboveBlack = med - sensorBlackLevel
 
         val (passed, reason) = when {
             excessAboveBlack > maxAllowedExcess ->
-                false to "Too bright (+${"%.1f".format(excessAboveBlack)} DN above black floor). Cover camera tighter!"
+                false to "Too bright (+${"%.1f".format(excessAboveBlack)} DN above black floor ${"%.0f".format(sensorBlackLevel)}). Cover camera tighter!"
             worst.second > maxAllowedEdge ->
-                false to "Edge light leak on ${worst.first} (+${"%.1f".format(worst.second)} DN). Tuck camera bar into blanket/bed!"
+                false to "Edge light leak on ${worst.first} (+${"%.1f".format(worst.second)} DN, limit ${"%.0f".format(maxAllowedEdge)}). Tuck camera bar into blanket/bed!"
             robustStd > maxAllowedNoise ->
                 false to "High background glow (σ=${"%.1f".format(robustStd)} DN). Move to darker spot."
             robustStd < 0.05 && isRawMode ->
@@ -531,9 +590,14 @@ class MuonHunter(
             width = imgWidth,
             height = imgHeight,
             blackLevel = sensorBlackLevel,
+            whiteLevel = sensorWhiteLevel,
             centerMedian = med,
             maxBorderExcess = worst.second,
             worstBorder = worst.first,
+            topExcess = topEx,
+            bottomExcess = botEx,
+            leftExcess = leftEx,
+            rightExcess = rightEx,
             readNoiseStd = robustStd,
         )
     }
@@ -550,6 +614,13 @@ class MuonHunter(
                     verifyFrames = 0
                     verifyMedians.clear()
                     verifyNoiseStds.clear()
+                    Log.i(
+                        TAG,
+                        "DARK_CHECK FAIL med=${"%.1f".format(metrics.centerMedian)} black=${"%.0f".format(metrics.blackLevel)} " +
+                            "white=${"%.0f".format(metrics.whiteLevel)} sigma=${"%.1f".format(metrics.readNoiseStd)} " +
+                            "borders[T=${"%.1f".format(metrics.topExcess)} B=${"%.1f".format(metrics.bottomExcess)} " +
+                            "L=${"%.1f".format(metrics.leftExcess)} R=${"%.1f".format(metrics.rightExcess)}]"
+                    )
                     emitStatus(MuonPhase.VERIFYING_DARKNESS, "Waiting for darkness: ${metrics.reason}")
                     return
                 }
@@ -581,7 +652,7 @@ class MuonHunter(
                     emitStatus(phase, "Light detected during calibration! ${metrics.reason}")
                     return
                 }
-                val thresh = (calibratedBaseline + max(if (isRawMode) 36.0 else 18.0, 6.5 * calibratedSigma)).toInt()
+                val thresh = (calibratedBaseline + max(if (isRawMode) 36.0 * rawBitScale else 18.0, 6.5 * calibratedSigma)).toInt()
                 val bright = findBrightPixels(thresh, maxCount = 8000)
                 if (bright == null) {
                     lightRejectedFrames++
@@ -603,6 +674,13 @@ class MuonHunter(
                 } else {
                     phase = MuonPhase.HUNTING
                     startTimeMs = System.currentTimeMillis()
+                    writeStatusFile(phase, 0L)
+                    Log.i(
+                        TAG,
+                        "HUNTING_STARTED mode=${modeLabel()} baseline=${"%.2f".format(calibratedBaseline)} " +
+                            "sigma=${"%.2f".format(calibratedSigma)} hotPx=${hotPixelMask.size} " +
+                            "dir=${hitsDir?.name}"
+                    )
                     emitStatus(
                         phase,
                         "HUNTING MUONS 🌌 · ${hotPixelMask.size} hot px masked · leave phone face-down!",
@@ -635,7 +713,7 @@ class MuonHunter(
                     return
                 }
                 framesScanned++
-                val thresh = (calibratedBaseline + max(if (isRawMode) 42.0 else 20.0, 7.0 * calibratedSigma)).toInt()
+                val thresh = (calibratedBaseline + max(if (isRawMode) 42.0 * rawBitScale else 20.0, 7.0 * calibratedSigma)).toInt()
                 val bright = findBrightPixels(thresh, maxCount = 2500)
                 if (bright == null) {
                     // Sudden flash / light leak across frame
@@ -647,6 +725,18 @@ class MuonHunter(
 
                 if (bright.isNotEmpty()) {
                     analyzeClusters(bright, thresh)
+                }
+
+                if (framesScanned % 15 == 0) {
+                    val elapsed = computeElapsedSeconds()
+                    writeStatusFile(phase, elapsed)
+                    Log.i(
+                        TAG,
+                        "HEARTBEAT elapsed=${elapsed}s frames=$framesScanned rejected=$lightRejectedFrames " +
+                            "hotPx=${hotPixelMask.size} hits=$hitCounter (T=$trackCount W=$wormCount S=$spotCount) " +
+                            "med=${"%.1f".format(metrics.centerMedian)} edge(${metrics.worstBorder})=+${"%.1f".format(metrics.maxBorderExcess)} " +
+                            "sigma=${"%.2f".format(metrics.readNoiseStd)}"
+                    )
                 }
 
                 if (framesScanned % 3 == 0 || latestHit != null) {
@@ -833,6 +923,12 @@ class MuonHunter(
                 put("crop_file", cropFile.name)
             }
             logFile?.appendText(json.toString() + "\n")
+            writeStatusFile(phase, computeElapsedSeconds())
+            Log.i(
+                TAG,
+                "HIT #$hitCounter cls=$cls px=${cluster.size} peak=+$peakDn sum=$sumDn " +
+                    "aspect=${hit.aspectRatio} pos=($cx,$cy) file=${cropFile.name}"
+            )
             emitStatus(
                 phase,
                 "HIT #$hitCounter: $cls (${cluster.size}px, peak +$peakDn DN, aspect ${hit.aspectRatio})!",
@@ -892,13 +988,78 @@ class MuonHunter(
     }
 
     private fun fail(msg: String) {
+        val elapsed = computeElapsedSeconds()
         running = false
+        releaseWakeLock()
         phase = MuonPhase.ERROR
-        emitStatus(MuonPhase.ERROR, msg)
+        writeStatusFile(MuonPhase.ERROR, elapsed, errorMsg = msg)
+        Log.e(TAG, "ERROR: $msg")
+        emitStatus(MuonPhase.ERROR, msg, elapsedOverride = elapsed)
     }
 
-    private fun emitStatus(curPhase: MuonPhase, msg: String) {
-        val elapsed = if (startTimeMs > 0L && curPhase == MuonPhase.HUNTING) {
+    private fun computeElapsedSeconds(): Long =
+        if (startTimeMs > 0L) (System.currentTimeMillis() - startTimeMs) / 1000L else 0L
+
+    private fun writeStatusFile(curPhase: MuonPhase, elapsed: Long, errorMsg: String? = null) {
+        val f = statusFile ?: return
+        try {
+            val lc = lastLightMetrics
+            val obj = JSONObject().apply {
+                put("session_dir", hitsDir?.name ?: "")
+                put("started_utc", startedUtc)
+                put("updated_utc", utcNowIso())
+                put("phase", curPhase.name)
+                put("mode", modeLabel())
+                put("width", imgWidth)
+                put("height", imgHeight)
+                put("iso", chosenIso)
+                put("exposure_ms", chosenExposureNs / 1_000_000L)
+                put("black_level", sensorBlackLevel)
+                put("white_level", sensorWhiteLevel)
+                put("raw_bit_scale", rawBitScale)
+                put("calibrated_baseline", calibratedBaseline)
+                put("calibrated_sigma", calibratedSigma)
+                put("elapsed_seconds", elapsed)
+                put("frames_scanned", framesScanned)
+                put("light_rejected_frames", lightRejectedFrames)
+                put("hot_pixels_masked", hotPixelMask.size)
+                put("total_hits", hitCounter)
+                put("tracks", trackCount)
+                put("worms", wormCount)
+                put("spots", spotCount)
+                if (errorMsg != null) put("error", errorMsg)
+                if (lc != null) {
+                    put(
+                        "last_light_check",
+                        JSONObject().apply {
+                            put("passed", lc.passed)
+                            put("reason", lc.reason)
+                            put("center_median", lc.centerMedian)
+                            put("max_border_excess", lc.maxBorderExcess)
+                            put("worst_border", lc.worstBorder)
+                            put("top_excess", lc.topExcess)
+                            put("bottom_excess", lc.bottomExcess)
+                            put("left_excess", lc.leftExcess)
+                            put("right_excess", lc.rightExcess)
+                            put("read_noise_std", lc.readNoiseStd)
+                        },
+                    )
+                }
+            }
+            f.writeText(obj.toString(2) + "\n")
+        } catch (exc: Exception) {
+            Log.w(TAG, "Failed writing session_status.json: ${exc.message}")
+        }
+    }
+
+    private var lastLoggedPhase: MuonPhase? = null
+
+    private fun emitStatus(curPhase: MuonPhase, msg: String, elapsedOverride: Long? = null) {
+        if (curPhase != lastLoggedPhase || curPhase == MuonPhase.VERIFYING_DARKNESS || curPhase == MuonPhase.PAUSED_LIGHT_LEAK || curPhase == MuonPhase.CALIBRATING_HOT_PIXELS) {
+            lastLoggedPhase = curPhase
+            Log.i(TAG, "STATE [$curPhase] $msg")
+        }
+        val elapsed = elapsedOverride ?: if (startTimeMs > 0L && curPhase == MuonPhase.HUNTING) {
             (System.currentTimeMillis() - startTimeMs) / 1000L
         } else {
             0L
@@ -920,5 +1081,9 @@ class MuonHunter(
                 latestHit = latestHit,
             )
         )
+    }
+
+    companion object {
+        private const val TAG = "MuonHunter"
     }
 }

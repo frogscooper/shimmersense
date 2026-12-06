@@ -1,6 +1,7 @@
 package dev.shimmersense.logger
 
 import android.Manifest
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -105,13 +106,9 @@ class MainActivity : AppCompatActivity() {
             text = "2. Start Muon Hunt (5s Countdown + Darkness Check)"
             setOnClickListener {
                 if (!muonHunter.isRunning) {
-                    renderedHitIds.clear()
-                    hitGallery.removeAllViews()
-                    muonHunter.start(countdownSec = 5)
-                    text = "Stop Muon Hunt"
+                    startMuonHuntUi(countdownSec = 5)
                 } else {
-                    muonHunter.stop()
-                    text = "2. Start Muon Hunt (5s Countdown + Darkness Check)"
+                    stopMuonHuntUi()
                 }
             }
         }
@@ -227,6 +224,49 @@ class MainActivity : AppCompatActivity() {
         root.addView(toggleBtn)
 
         setContentView(ScrollView(this).apply { addView(root) })
+        handleControlIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleControlIntent(intent)
+    }
+
+    private fun handleControlIntent(ctrlIntent: Intent?) {
+        if (ctrlIntent == null) return
+        if (ctrlIntent.getBooleanExtra("autostop_muon", false)) {
+            if (muonHunter.isRunning) {
+                stopMuonHuntUi()
+            }
+        } else if (ctrlIntent.getBooleanExtra("autostart_muon", false)) {
+            if (!muonHunter.isRunning) {
+                val countdown = ctrlIntent.getIntExtra("countdown_sec", 3)
+                val targetIso = ctrlIntent.getIntExtra("iso", 3200)
+                val targetExposureMs = ctrlIntent.getLongExtra("exposure_ms", 450L)
+                startMuonHuntUi(countdownSec = countdown, targetIso = targetIso, targetExposureMs = targetExposureMs)
+            }
+        }
+    }
+
+    private fun startMuonHuntUi(countdownSec: Int, targetIso: Int = 3200, targetExposureMs: Long = 450L) {
+        renderedHitIds.clear()
+        hitGallery.removeAllViews()
+        setScreenBrightness(0.02f)
+        muonHunter.start(countdownSec = countdownSec, targetIso = targetIso, targetExposureMs = targetExposureMs)
+        muonBtn.text = "Stop Muon Hunt"
+    }
+
+    private fun stopMuonHuntUi() {
+        muonHunter.stop()
+        setScreenBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+        muonBtn.text = "2. Start Muon Hunt (5s Countdown + Darkness Check)"
+    }
+
+    private fun setScreenBrightness(level: Float) {
+        val lp = window.attributes
+        lp.screenBrightness = level
+        window.attributes = lp
     }
 
     private fun addHitCard(hit: MuonHit) {
