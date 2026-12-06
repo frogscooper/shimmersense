@@ -225,6 +225,12 @@ __marimo__/
 .streamlit/secrets.toml
 
 
+# Android build artifacts
+android/.gradle/
+android/app/build/
+android/local.properties
+*.apk
+
 # Session logs and labeled captures. Keep these out until we decide what to publish.
 data/raw/
 data/sessions/
