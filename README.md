@@ -21,11 +21,17 @@ uv sync
 uv run shimmersense info
 uv run shimmersense probe --duration 25 --wifi-hz 25
 
-# Tier 2 live tools
+# Tier 2 live tools & 3D RF spatial mapping
 uv run shimmersense profile --duration 12
 uv run shimmersense fingerprint capture --spot desk_center --duration 15
 uv run shimmersense fingerprint match --duration 10
 uv run shimmersense watch --baseline 10 --window 3 --duration 30
+uv run shimmersense map3d live --duration 10 --output data/room_map3d.html
+# Unlock true 3D trilateration by capturing >=3 measured (x,y,z) spots:
+uv run shimmersense map3d capture --spot desk --xyz 0,0,0.85
+uv run shimmersense map3d capture --spot window --xyz 3.0,0,0.90
+uv run shimmersense map3d capture --spot door --xyz 1.5,3.5,0.85
+uv run shimmersense map3d build --output data/room_map3d.html
 
 # Phase 5 real-time multi-device hub & LAN streamer
 uv run shimmersense hub --host 0.0.0.0 --port 8765

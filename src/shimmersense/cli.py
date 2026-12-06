@@ -20,6 +20,14 @@ from shimmersense.privacy import IdentifierHasher
 from shimmersense.probe import render_probe_markdown, run_capability_probe
 from shimmersense.recorder import SessionRecorder
 from shimmersense.schema import SessionContext
+from shimmersense.spatial3d import (
+    DEFAULT_MAP3D_DB,
+    build_spatial3d_scene,
+    capture_positioned_scan,
+    load_map3d_scans,
+    render_spatial3d_html,
+    save_map3d_scans,
+)
 from shimmersense.sync import DEFAULT_SYNC_PORT, send_sync_ping
 from shimmersense.tier2 import (
     DEFAULT_FINGERPRINT_DB,
@@ -335,6 +343,120 @@ def _cmd_hub(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_xyz(raw: str) -> tuple[float, float, float]:
+    parts = [float(x.strip()) for x in raw.split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 3 comma-separated floats 'x,y,z', got {raw!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def _cmd_map3d(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    room_xyz = _parse_xyz(args.room_size)
+
+    if args.map_action == "list":
+        scans = load_map3d_scans(db_path)
+        print(
+            json.dumps(
+                {
+                    "db": str(db_path),
+                    "scan_count": len(scans),
+                    "trilateration_ready": len({s.position_xyz for s in scans}) >= 3,
+                    "scans": [
+                        {
+                            "spot": s.spot,
+                            "xyz": list(s.position_xyz),
+                            "day": s.day,
+                            "wifi_aps": len(s.wifi_aps),
+                            "ble_emitters": len(s.ble_emitters),
+                        }
+                        for s in scans
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.map_action == "capture":
+        xyz = _parse_xyz(args.xyz)
+        scan = asyncio.run(
+            capture_positioned_scan(
+                spot=args.spot,
+                position_xyz=xyz,
+                duration_s=args.duration,
+                notes=args.notes or "",
+                device_id=args.device_id,
+                wifi_interface=args.iface,
+                enable_ble=not args.no_ble,
+            )
+        )
+        scans = load_map3d_scans(db_path)
+        scans.append(scan)
+        save_map3d_scans(scans, db_path)
+        distinct = len({s.position_xyz for s in scans})
+        print(
+            json.dumps(
+                {
+                    "saved_to": str(db_path),
+                    "spot": scan.spot,
+                    "xyz": list(scan.position_xyz),
+                    "wifi_aps": len(scan.wifi_aps),
+                    "ble_emitters": len(scan.ble_emitters),
+                    "distinct_positions": distinct,
+                    "trilateration_ready": distinct >= 3,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.map_action == "build":
+        scans = load_map3d_scans(db_path)
+        if not scans:
+            print(
+                f"No scans in {db_path}. Run `shimmersense map3d capture` or `shimmersense map3d live` first.",
+                file=sys.stderr,
+            )
+            return 1
+        scene = build_spatial3d_scene(scans, room_size_xyz=room_xyz)
+    elif args.map_action == "live":
+        scan = asyncio.run(
+            capture_positioned_scan(
+                spot=args.spot,
+                position_xyz=(0.0, 0.0, 0.85),
+                duration_s=args.duration,
+                device_id=args.device_id,
+                wifi_interface=args.iface,
+                enable_ble=not args.no_ble,
+            )
+        )
+        scene = build_spatial3d_scene([scan], room_size_xyz=room_xyz)
+    else:
+        return 1
+
+    out_html = Path(args.output)
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+    out_html.write_text(render_spatial3d_html(scene), encoding="utf-8")
+    if args.output_json:
+        out_json = Path(args.output_json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(scene, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "mode": scene["mode"],
+                "bearing_measured": scene["bearing_measured"],
+                "html": str(out_html),
+                "summary": scene["summary"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_stream(args: argparse.Namespace) -> int:
     asyncio.run(
         run_streamer(
@@ -487,6 +609,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_stream.add_argument("--interval", type=float, default=0.5, help="HTTP batch upload interval (s).")
     p_stream.add_argument("--duration", type=float, default=None, help="Optional duration in seconds.")
     p_stream.set_defaults(func=_cmd_stream)
+
+    p_m3 = sub.add_parser("map3d", help="3D RF spatial map (single-node radial shells or >=3-spot 3D trilateration).")
+    p_m3.add_argument("--db", default=str(DEFAULT_MAP3D_DB), help="Path to positioned 3D scans JSON.")
+    p_m3.add_argument("--room-size", default="5.0,4.5,2.7", help="Reference room dimensions x,y,z in meters.")
+    m3_sub = p_m3.add_subparsers(dest="map_action", required=True)
+
+    p_m3_live = m3_sub.add_parser("live", help="Capture a live snapshot and render a 3D radial RF map HTML.")
+    p_m3_live.add_argument("--spot", default="laptop", help="Receiver label.")
+    p_m3_live.add_argument("--duration", type=float, default=8.0, help="Capture duration in seconds.")
+    p_m3_live.add_argument("--output", default="data/room_map3d.html", help="Output interactive HTML path.")
+    p_m3_live.add_argument("--output-json", help="Optional path to save scene JSON.")
+    p_m3_live.add_argument("--device-id", help="Override device identifier label.")
+    p_m3_live.add_argument("--iface", help="Override Wi-Fi interface (Linux).")
+    p_m3_live.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+
+    p_m3_cap = m3_sub.add_parser("capture", help="Capture a positioned (x,y,z) scan for 3D trilateration.")
+    p_m3_cap.add_argument("--spot", required=True, help="Spot name (e.g., desk, window, door).")
+    p_m3_cap.add_argument("--xyz", required=True, help="Receiver coordinates x,y,z in meters (e.g., 0,0,0.85).")
+    p_m3_cap.add_argument("--duration", type=float, default=10.0, help="Capture duration in seconds.")
+    p_m3_cap.add_argument("--notes", help="Optional notes.")
+    p_m3_cap.add_argument("--device-id", help="Override device identifier label.")
+    p_m3_cap.add_argument("--iface", help="Override Wi-Fi interface (Linux).")
+    p_m3_cap.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+
+    p_m3_bld = m3_sub.add_parser("build", help="Build 3D HTML map from stored positioned scans.")
+    p_m3_bld.add_argument("--output", default="data/room_map3d.html", help="Output interactive HTML path.")
+    p_m3_bld.add_argument("--output-json", help="Optional path to save scene JSON.")
+
+    m3_sub.add_parser("list", help="List stored positioned 3D scans.")
+    p_m3.set_defaults(func=_cmd_map3d)
 
     return parser
 

@@ -230,6 +230,9 @@ data/raw/
 data/sessions/
 data/probes/
 data/fingerprints.json
+data/map3d_scans.json
+data/*.html
+data/*.json
 .shimmersense_salt
 *.pcap
 *.pcapng

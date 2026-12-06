@@ -462,19 +462,48 @@ def _rf_vector_distance(
     return round(total_d / total_w, 3) if total_w > 0 else None, len(shared)
 
 
+def _ble_tier_profile(ble_anchors: dict[str, float]) -> dict[str, int]:
+    tiers = {"very_close": 0, "same_room": 0, "nearby": 0, "distant": 0}
+    for rssi in ble_anchors.values():
+        tiers[classify_ble_distance_tier(rssi)] += 1
+    return tiers
+
+
 def match_spot_fingerprint(
     query: SpotFingerprint,
     database: list[SpotFingerprint],
 ) -> list[SpotMatchCandidate]:
-    """Rank stored spot fingerprints by multi-modal RF distance (lower is closer)."""
+    """Rank stored spot fingerprints by multi-modal RF distance (lower is closer).
+
+    Weights Wi-Fi 2x2 MIMO + Multi-AP higher than raw BLE addresses because modern
+    BLE devices rotate Random Resolvable Private Addresses (RPAs) every ~15 minutes.
+    When BLE address overlap is low (cross-hour/cross-day), falls back cleanly to
+    rotation-invariant BLE distance-tier profile similarity.
+    """
     candidates: list[SpotMatchCandidate] = []
+    q_tiers = _ble_tier_profile(query.ble_anchors)
     for ref in database:
-        ble_dist, ble_ov = _rf_vector_distance(
+        ble_raw_dist, ble_ov = _rf_vector_distance(
             query.ble_anchors,
             ref.ble_anchors,
             floor_dbm=-95.0,
             missing_threshold_dbm=-72.0,
         )
+        r_tiers = _ble_tier_profile(ref.ble_anchors)
+        tier_l1 = sum(abs(q_tiers[k] - r_tiers[k]) for k in q_tiers)
+        ble_tier_dist = round(tier_l1 * 1.2, 3)
+
+        # Trust exact BLE address distance only when >=4 anchors still share addresses;
+        # otherwise blend toward rotation-invariant tier profile.
+        if ble_raw_dist is None:
+            ble_dist = None
+        elif ble_ov >= 4:
+            ble_dist = ble_raw_dist
+        elif ble_ov >= 1:
+            ble_dist = round(0.35 * ble_raw_dist + 0.65 * ble_tier_dist, 3)
+        else:
+            ble_dist = ble_tier_dist
+
         ap_dist, ap_ov = _rf_vector_distance(
             query.wifi_aps,
             ref.wifi_aps,
@@ -490,14 +519,14 @@ def match_spot_fingerprint(
                 3,
             )
 
-        # Composite weighted average over available modalities
+        # Composite weighted average favoring RPA-immune Wi-Fi MIMO + Multi-AP
         parts: list[tuple[float, float]] = []
-        if ble_dist is not None:
-            parts.append((ble_dist, 0.50))
-        if ap_dist is not None:
-            parts.append((ap_dist, 0.25))
         if mimo_dist is not None:
-            parts.append((mimo_dist, 0.25))
+            parts.append((mimo_dist, 0.40))
+        if ap_dist is not None:
+            parts.append((ap_dist, 0.35))
+        if ble_dist is not None:
+            parts.append((ble_dist, 0.25))
 
         if not parts:
             continue
