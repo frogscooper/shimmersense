@@ -105,4 +105,4 @@ Copy the resulting sanitized Markdown summary into this section once measured, n
 
 ## 3. Android Host
 
-**Status**: Planned next within Phase 1 (Kotlin app writing the exact same `v1.0` JSONL + `manifest.json` format for `wifi_link`, `wifi_scan`, `ble_adv`, `barometer`, `magnetometer`, `imu`, `light`, `gnss`, `cellular`, `thermal`, plus one-time capability checks for Wi-Fi RTT, UWB, and BLE Channel Sounding).
+**Status**: Multi-modal Kotlin logger app implemented in [`android/`](../android/README.md) writing the exact same `v1.0` JSONL + `manifest.json` schema (with byte-for-byte matching HMAC-SHA256 salt hashing) plus live streaming to `shimmersense hub` and an on-device one-time capability probe (`CapabilityProber`) for barometer, magnetometer, IMU, light/proximity, GNSS, cellular, Wi-Fi RTT (802.11mc), UWB, and BLE 2M/Coded/Extended Advertising; awaiting first on-device APK run.

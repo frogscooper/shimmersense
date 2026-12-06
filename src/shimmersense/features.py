@@ -21,6 +21,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from shimmersense.events import (
+    detect_barometer_pulses,
+    detect_imu_impulses,
+    detect_light_steps,
+    goertzel_power,
+)
 from shimmersense.schema import SessionManifest, iter_jsonl
 
 
@@ -416,6 +422,239 @@ def extract_thermal_window_features(thermal_records: list[dict[str, Any]]) -> di
     return feats
 
 
+def extract_barometer_window_features(
+    baro_records: list[dict[str, Any]],
+    *,
+    window_s: float,
+) -> dict[str, float]:
+    """Extract sub-millibar pressure level, drift slope, high-pass peak, and pulse count."""
+    pts = [
+        (int(r["ts_mono_ns"]), float(r.get("data", r)["pressure_hpa"]))
+        for r in baro_records
+        if isinstance(r.get("data", r).get("pressure_hpa"), (int, float))
+    ]
+    if not pts:
+        return {}
+    vals = [p[1] for p in pts]
+    med = statistics.median(vals)
+    residuals = [v - med for v in vals]
+    slope = (vals[-1] - vals[0]) / window_s if window_s > 0 and len(vals) >= 2 else 0.0
+    pulses = detect_barometer_pulses(baro_records, baseline_window_s=min(window_s, 6.0))
+    return {
+        "baro_pressure_mean_hpa": round(statistics.fmean(vals), 4),
+        "baro_pressure_std_hpa": round(statistics.pstdev(vals) if len(vals) > 1 else 0.0, 5),
+        "baro_pressure_range_hpa": round(max(vals) - min(vals), 5),
+        "baro_residual_peak_hpa": round(max(abs(r) for r in residuals), 5),
+        "baro_slope_hpa_s": round(slope, 5),
+        "baro_pulse_count": float(len(pulses)),
+    }
+
+
+def extract_magnetometer_window_features(
+    mag_records: list[dict[str, Any]],
+    *,
+    window_s: float,
+) -> dict[str, float]:
+    """Extract 3-axis magnetic magnitude, variation, and 50/60 Hz AC hum bandpower."""
+    mags: list[float] = []
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for rec in mag_records:
+        d = rec.get("data", rec)
+        mx, my, mz = d.get("mx"), d.get("my"), d.get("mz")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (mx, my, mz)):
+            fx, fy, fz = float(mx), float(my), float(mz)
+            xs.append(fx)
+            ys.append(fy)
+            zs.append(fz)
+            mags.append(math.sqrt(fx * fx + fy * fy + fz * fz))
+    if not mags:
+        return {}
+    sample_hz = len(mags) / window_s if window_s > 0 else 0.0
+    feats: dict[str, float] = {
+        "mag_norm_mean_ut": round(statistics.fmean(mags), 4),
+        "mag_norm_std_ut": round(statistics.pstdev(mags) if len(mags) > 1 else 0.0, 4),
+        "mag_norm_range_ut": round(max(mags) - min(mags), 4),
+        "mag_x_std_ut": round(statistics.pstdev(xs) if len(xs) > 1 else 0.0, 4),
+        "mag_y_std_ut": round(statistics.pstdev(ys) if len(ys) > 1 else 0.0, 4),
+        "mag_z_std_ut": round(statistics.pstdev(zs) if len(zs) > 1 else 0.0, 4),
+    }
+    if sample_hz > 125.0:
+        feats["mag_hum_50hz_power"] = round(goertzel_power(mags, sample_hz, 50.0), 6)
+        feats["mag_hum_60hz_power"] = round(goertzel_power(mags, sample_hz, 60.0), 6)
+    return feats
+
+
+def extract_imu_window_features(
+    imu_records: list[dict[str, Any]],
+    *,
+    window_s: float,
+) -> dict[str, float]:
+    """Extract resting-IMU structural vibration RMS, jerk, impulse count, and spectral bands."""
+    accel_mags: list[float] = []
+    gyro_mags: list[float] = []
+    for rec in imu_records:
+        d = rec.get("data", rec)
+        ax, ay, az = d.get("ax"), d.get("ay"), d.get("az")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (ax, ay, az)):
+            accel_mags.append(math.sqrt(float(ax) ** 2 + float(ay) ** 2 + float(az) ** 2))
+        gx, gy, gz = d.get("gx"), d.get("gy"), d.get("gz")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (gx, gy, gz)):
+            gyro_mags.append(math.sqrt(float(gx) ** 2 + float(gy) ** 2 + float(gz) ** 2))
+    if not accel_mags and not gyro_mags:
+        return {}
+
+    feats: dict[str, float] = {}
+    if accel_mags:
+        mean_a = statistics.fmean(accel_mags)
+        ac = [a - mean_a for a in accel_mags]
+        rms = math.sqrt(statistics.fmean(v * v for v in ac))
+        peak = max(abs(v) for v in ac)
+        jerks = [abs(accel_mags[i] - accel_mags[i - 1]) for i in range(1, len(accel_mags))]
+        jerk_rms = math.sqrt(statistics.fmean(j * j for j in jerks)) if jerks else 0.0
+        impulses = detect_imu_impulses(imu_records)
+
+        feats.update(
+            {
+                "imu_accel_vib_rms": round(rms, 5),
+                "imu_accel_vib_peak": round(peak, 5),
+                "imu_accel_jerk_rms": round(jerk_rms, 5),
+                "imu_impulse_count": float(len(impulses)),
+            }
+        )
+        sample_hz = len(accel_mags) / window_s if window_s > 0 else 0.0
+        if sample_hz >= 25.0:
+            low_p = sum(goertzel_power(ac, sample_hz, f) for f in (2.0, 3.0, 4.0))
+            mid_p = sum(goertzel_power(ac, sample_hz, f) for f in (8.0, 12.0, 16.0))
+            feats["imu_band_low_2_4hz"] = round(low_p, 6)
+            feats["imu_band_mid_8_16hz"] = round(mid_p, 6)
+        if sample_hz >= 80.0:
+            high_p = sum(goertzel_power(ac, sample_hz, f) for f in (25.0, 30.0, 35.0))
+            feats["imu_band_high_25_35hz"] = round(high_p, 6)
+
+    if gyro_mags:
+        feats["imu_gyro_rms"] = round(
+            math.sqrt(statistics.fmean(g * g for g in gyro_mags)), 5
+        )
+        feats["imu_gyro_peak"] = round(max(gyro_mags), 5)
+
+    return feats
+
+
+def extract_light_window_features(light_records: list[dict[str, Any]]) -> dict[str, float]:
+    """Extract ambient lux, log-lux variation, color temperature, and step/shadow count."""
+    lux_vals: list[float] = []
+    cct_vals: list[float] = []
+    prox_near = 0
+    for rec in light_records:
+        d = rec.get("data", rec)
+        lux = d.get("lux")
+        if isinstance(lux, (int, float)) and not isinstance(lux, bool) and lux >= 0:
+            lux_vals.append(float(lux))
+        cct = d.get("color_temp_k")
+        if isinstance(cct, (int, float)) and not isinstance(cct, bool) and cct > 0:
+            cct_vals.append(float(cct))
+        prox = d.get("proximity_cm")
+        if isinstance(prox, (int, float)) and prox < 3.0:
+            prox_near += 1
+
+    if not lux_vals and not cct_vals:
+        return {}
+
+    feats: dict[str, float] = {}
+    if lux_vals:
+        log_lux = [math.log10(v + 1.0) for v in lux_vals]
+        steps = detect_light_steps(light_records)
+        feats.update(
+            {
+                "light_lux_mean": round(statistics.fmean(lux_vals), 3),
+                "light_lux_std": round(statistics.pstdev(lux_vals) if len(lux_vals) > 1 else 0.0, 3),
+                "light_log_lux_mean": round(statistics.fmean(log_lux), 4),
+                "light_log_lux_range": round(max(log_lux) - min(log_lux), 4),
+                "light_step_count": float(len(steps)),
+                "light_prox_near_count": float(prox_near),
+            }
+        )
+    if cct_vals:
+        feats["light_cct_mean_k"] = round(statistics.fmean(cct_vals), 1)
+    return feats
+
+
+def extract_gnss_window_features(gnss_records: list[dict[str, Any]]) -> dict[str, float]:
+    """Extract raw GNSS C/N0 and sky-view elevation/azimuth shadowing features."""
+    cn0_all: list[float] = []
+    cn0_high_el: list[float] = []
+    cn0_low_el: list[float] = []
+    multipath_count = 0
+    sat_counts: list[int] = []
+
+    for rec in gnss_records:
+        d = rec.get("data", rec)
+        sats = d.get("satellites")
+        if isinstance(sats, list):
+            sat_counts.append(len(sats))
+            for sat in sats:
+                cn0 = sat.get("cn0_dbhz")
+                el = sat.get("elevation_deg")
+                mp = sat.get("multipath")
+                if isinstance(cn0, (int, float)):
+                    cn0_all.append(float(cn0))
+                    if isinstance(el, (int, float)):
+                        if el >= 45.0:
+                            cn0_high_el.append(float(cn0))
+                        elif el <= 30.0:
+                            cn0_low_el.append(float(cn0))
+                if mp in (1, True, "detected"):
+                    multipath_count += 1
+        elif isinstance(d.get("cn0_dbhz"), (int, float)):
+            cn0_all.append(float(d["cn0_dbhz"]))
+
+    if not cn0_all and not sat_counts:
+        return {}
+    feats: dict[str, float] = {}
+    if sat_counts:
+        feats["gnss_sat_count_mean"] = round(statistics.fmean(sat_counts), 2)
+    if cn0_all:
+        feats["gnss_cn0_mean_dbhz"] = round(statistics.fmean(cn0_all), 3)
+        feats["gnss_cn0_max_dbhz"] = round(max(cn0_all), 3)
+        feats["gnss_multipath_ratio"] = round(multipath_count / len(cn0_all), 4)
+    if cn0_high_el and cn0_low_el:
+        feats["gnss_sky_shadow_delta_db"] = round(
+            statistics.fmean(cn0_high_el) - statistics.fmean(cn0_low_el), 3
+        )
+    return feats
+
+
+def extract_cellular_window_features(cell_records: list[dict[str, Any]]) -> dict[str, float]:
+    """Extract serving & neighbor cellular RSRP/RSRQ/RSSNR building attenuation features."""
+    rsrp: list[float] = []
+    rsrq: list[float] = []
+    rssnr: list[float] = []
+    neighbors: list[float] = []
+    for rec in cell_records:
+        d = rec.get("data", rec)
+        if isinstance(d.get("rsrp_dbm"), (int, float)):
+            rsrp.append(float(d["rsrp_dbm"]))
+        if isinstance(d.get("rsrq_db"), (int, float)):
+            rsrq.append(float(d["rsrq_db"]))
+        if isinstance(d.get("rssnr_db"), (int, float)):
+            rssnr.append(float(d["rssnr_db"]))
+        if isinstance(d.get("neighbor_count"), (int, float)):
+            neighbors.append(float(d["neighbor_count"]))
+    feats: dict[str, float] = {}
+    if rsrp:
+        feats["cell_rsrp_mean_dbm"] = round(statistics.fmean(rsrp), 3)
+        feats["cell_rsrp_std_dbm"] = round(statistics.pstdev(rsrp) if len(rsrp) > 1 else 0.0, 3)
+    if rsrq:
+        feats["cell_rsrq_mean_db"] = round(statistics.fmean(rsrq), 3)
+    if rssnr:
+        feats["cell_rssnr_mean_db"] = round(statistics.fmean(rssnr), 3)
+    if neighbors:
+        feats["cell_neighbor_count_mean"] = round(statistics.fmean(neighbors), 2)
+    return feats
+
+
 def _resolve_window_label(
     markers: list[dict[str, Any]],
     start_mono_ns: int,
@@ -464,11 +703,28 @@ def extract_session_windows(
     wifi_recs = streams.get("wifi_link", [])
     ble_recs = streams.get("ble_adv", [])
     thermal_recs = streams.get("thermal", [])
+    baro_recs = streams.get("barometer", [])
+    mag_recs = streams.get("magnetometer", [])
+    imu_recs = streams.get("imu", [])
+    light_recs = streams.get("light", [])
+    gnss_recs = streams.get("gnss", [])
+    cell_recs = streams.get("cellular", [])
     markers = streams.get("marker", [])
 
+    all_streams = (
+        wifi_recs,
+        ble_recs,
+        thermal_recs,
+        baro_recs,
+        mag_recs,
+        imu_recs,
+        light_recs,
+        gnss_recs,
+        cell_recs,
+    )
     all_ts = [
         int(r["ts_mono_ns"])
-        for recs in (wifi_recs, ble_recs, thermal_recs)
+        for recs in all_streams
         for r in recs
         if "ts_mono_ns" in r
     ]
@@ -485,20 +741,36 @@ def extract_session_windows(
     anchors = baseline.ble_anchors if baseline is not None else discover_ble_anchors(ble_recs)
     wifi_base = baseline.wifi if baseline is not None else None
 
+    def _slice(recs: list[dict[str, Any]], start: int, end: int) -> list[dict[str, Any]]:
+        return [r for r in recs if start <= int(r["ts_mono_ns"]) < end]
+
     windows: list[WindowSample] = []
     cur = t_min
     idx = 0
     while cur + win_ns <= t_max:
         end = cur + win_ns
-        w_wifi = [r for r in wifi_recs if cur <= int(r["ts_mono_ns"]) < end]
-        w_ble = [r for r in ble_recs if cur <= int(r["ts_mono_ns"]) < end]
-        w_th = [r for r in thermal_recs if cur <= int(r["ts_mono_ns"]) < end]
+        w_wifi = _slice(wifi_recs, cur, end)
+        w_ble = _slice(ble_recs, cur, end)
+        w_th = _slice(thermal_recs, cur, end)
+        w_baro = _slice(baro_recs, cur, end)
+        w_mag = _slice(mag_recs, cur, end)
+        w_imu = _slice(imu_recs, cur, end)
+        w_light = _slice(light_recs, cur, end)
+        w_gnss = _slice(gnss_recs, cur, end)
+        w_cell = _slice(cell_recs, cur, end)
 
         feats: dict[str, float] = {}
         feats.update(extract_wifi_window_features(w_wifi, window_s=window_s, baseline=wifi_base))
         ble_feats, disturbed = extract_ble_window_features(w_ble, window_s=window_s, anchors=anchors)
-        feats.update(ble_feats)
+        if w_ble or ble_recs:
+            feats.update(ble_feats)
         feats.update(extract_thermal_window_features(w_th))
+        feats.update(extract_barometer_window_features(w_baro, window_s=window_s))
+        feats.update(extract_magnetometer_window_features(w_mag, window_s=window_s))
+        feats.update(extract_imu_window_features(w_imu, window_s=window_s))
+        feats.update(extract_light_window_features(w_light))
+        feats.update(extract_gnss_window_features(w_gnss))
+        feats.update(extract_cellular_window_features(w_cell))
 
         label = _resolve_window_label(markers, cur, end)
         windows.append(

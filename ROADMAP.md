@@ -1,6 +1,6 @@
 # Shimmersense Roadmap
 
-Status: Phase 1 in progress (unified schema, Linux & Windows collectors, probe/recorder/validator CLI, and Linux laptop timing study complete in [docs/CAPABILITIES.md](docs/CAPABILITIES.md); Windows desktop live probe & Android logger remaining to exit Phase 1).
+Status: core stack implemented across Phases 1–5 (Linux, Windows, and Android collectors; unified v1.0 schema & validator; Phase 2 collection protocol & LAN sync; 9-modality feature engine, discrete event detectors, RF profiler, spot fingerprinting, leakage-free CV/ablation harness; multi-device fusion & optional PyTorch TCN; local LAN hub & live dashboard). Empirical exit criteria now depend on live Windows/Android probes and multi-day labeled dataset collection.
 
 Work through the phases in order. A phase is done only when its exit criteria are met, not when code merely exists. Numeric targets (minutes of data, window lengths, accuracies) are starting points to be calibrated after Phase 1 measures real per-chip update rates.
 

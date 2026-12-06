@@ -15,6 +15,7 @@ from shimmersense.collectors import (
     default_device_id,
 )
 from shimmersense.evaluate import render_ablation_markdown, run_ablation_suite
+from shimmersense.hub import run_hub, run_streamer
 from shimmersense.privacy import IdentifierHasher
 from shimmersense.probe import render_probe_markdown, run_capability_probe
 from shimmersense.recorder import SessionRecorder
@@ -288,6 +289,22 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    if args.model == "tcn":
+        from shimmersense.features import extract_session_windows
+        from shimmersense.train_torch import SequenceTrainConfig, train_and_evaluate_tcn
+
+        session_dirs = sorted(p.parent for p in Path(args.sessions_dir).glob("*/manifest.json"))
+        windows = []
+        for sdir in session_dirs:
+            windows.extend(extract_session_windows(sdir, window_s=args.window, step_s=args.step))
+        cfg = SequenceTrainConfig(seq_len=args.seq_len, epochs=args.epochs)
+        out = {}
+        for mode in ("session", "day"):
+            res = train_and_evaluate_tcn(windows, split_mode=mode, config=cfg)
+            out[mode] = res.to_dict() if res is not None else None
+        print(json.dumps(out, indent=2))
+        return 0
+
     report = run_ablation_suite(
         Path(args.sessions_dir),
         window_s=args.window,
@@ -298,6 +315,37 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(render_ablation_markdown(report))
+    return 0
+
+
+def _cmd_hub(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_hub(
+            host=args.host,
+            port=args.port,
+            baseline_s=args.baseline,
+            window_s=args.window,
+            run_local_collectors=not args.no_local,
+            device_id=args.device_id,
+            wifi_interface=args.iface,
+            enable_ble=not args.no_ble,
+            duration_s=args.duration,
+        )
+    )
+    return 0
+
+
+def _cmd_stream(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_streamer(
+            hub_url=args.hub,
+            device_id=args.device_id,
+            wifi_interface=args.iface,
+            enable_ble=not args.no_ble,
+            batch_interval_s=args.interval,
+            duration_s=args.duration,
+        )
+    )
     return 0
 
 
@@ -409,13 +457,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
     p_watch.set_defaults(func=_cmd_watch)
 
-    p_eval = sub.add_parser("eval", help="Phase 3: Run leakage-free session & day-held-out ablation suite.")
+    p_eval = sub.add_parser("eval", help="Phase 3/4: Run leakage-free session & day-held-out ablation suite.")
     p_eval.add_argument("--sessions-dir", default="data/sessions", help="Root folder containing recorded sessions.")
     p_eval.add_argument("--window", type=float, default=5.0, help="Feature window seconds.")
     p_eval.add_argument("--step", type=float, default=2.5, help="Window stride seconds.")
-    p_eval.add_argument("--model", choices=["nearest_centroid", "knn"], default="nearest_centroid", help="Baseline classifier.")
+    p_eval.add_argument("--model", choices=["nearest_centroid", "knn", "tcn"], default="nearest_centroid", help="Classifier or PyTorch TCN.")
+    p_eval.add_argument("--seq-len", type=int, default=8, help="TCN sequence length (when --model tcn).")
+    p_eval.add_argument("--epochs", type=int, default=35, help="TCN training epochs (when --model tcn).")
     p_eval.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
     p_eval.set_defaults(func=_cmd_eval)
+
+    p_hub = sub.add_parser("hub", help="Phase 5: Start live multi-device environmental state hub & dashboard.")
+    p_hub.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for LAN devices).")
+    p_hub.add_argument("--port", type=int, default=8765, help="HTTP/SSE port.")
+    p_hub.add_argument("--baseline", type=float, default=10.0, help="Per-device calm baseline seconds.")
+    p_hub.add_argument("--window", type=float, default=3.0, help="Live sliding window seconds.")
+    p_hub.add_argument("--no-local", action="store_true", help="Do not run local collectors on the hub host.")
+    p_hub.add_argument("--device-id", help="Override local device ID.")
+    p_hub.add_argument("--iface", help="Override Wi-Fi interface (Linux).")
+    p_hub.add_argument("--no-ble", action="store_true", help="Disable local BLE scanning.")
+    p_hub.add_argument("--duration", type=float, default=None, help="Optional duration in seconds.")
+    p_hub.set_defaults(func=_cmd_hub)
+
+    p_stream = sub.add_parser("stream", help="Phase 5: Stream local device telemetry live to a Shimmersense Hub.")
+    p_stream.add_argument("--hub", required=True, help="Hub base URL (e.g. http://192.168.1.10:8765).")
+    p_stream.add_argument("--device-id", help="Override device identifier label.")
+    p_stream.add_argument("--iface", help="Override Wi-Fi interface (Linux).")
+    p_stream.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+    p_stream.add_argument("--interval", type=float, default=0.5, help="HTTP batch upload interval (s).")
+    p_stream.add_argument("--duration", type=float, default=None, help="Optional duration in seconds.")
+    p_stream.set_defaults(func=_cmd_stream)
 
     return parser
 

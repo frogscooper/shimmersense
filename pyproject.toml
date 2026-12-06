@@ -10,6 +10,12 @@ dependencies = [
     "bleak>=0.22.0",
 ]
 
+[project.optional-dependencies]
+ml = [
+    "numpy>=2.0",
+    "torch>=2.4",
+]
+
 [project.scripts]
 shimmersense = "shimmersense.cli:main"
 

@@ -24,8 +24,26 @@ MODALITY_FEATURE_PREFIXES: dict[str, tuple[str, ...]] = {
     "wifi_only": ("wifi_",),
     "ble_only": ("ble_",),
     "thermal_only": ("thermal_",),
+    "barometer_only": ("baro_",),
+    "magnetometer_only": ("mag_",),
+    "imu_only": ("imu_",),
+    "light_only": ("light_",),
+    "gnss_only": ("gnss_",),
+    "cellular_only": ("cell_",),
+    "rf_only": ("wifi_", "ble_", "gnss_", "cell_"),
+    "physical_only": ("baro_", "mag_", "imu_", "light_", "thermal_"),
     "wifi_plus_ble": ("wifi_", "ble_"),
-    "all_combined": ("wifi_", "ble_", "thermal_"),
+    "all_combined": (
+        "wifi_",
+        "ble_",
+        "thermal_",
+        "baro_",
+        "mag_",
+        "imu_",
+        "light_",
+        "gnss_",
+        "cell_",
+    ),
 }
 
 
