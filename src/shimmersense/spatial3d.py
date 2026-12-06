@@ -451,16 +451,32 @@ def build_positioned_scan_from_buffers(
 def build_spatial3d_scene(
     scans: list[PositionedScan],
     *,
-    room_size_xyz: tuple[float, float, float] = (5.0, 4.5, 2.7),
+    room_size_xyz: tuple[float, float, float] | None = None,
     max_ble_nodes: int = 50,
+    sonar_report: dict[str, Any] | None = None,
+    link_graph: dict[str, Any] | None = None,
+    multiband: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a complete 3D RF scene from 1 scan (radial shells) or >=3 scans (trilaterated 3D)."""
+    """Build a complete 3D RF + optional acoustic room scene."""
     if not scans:
         raise ValueError("At least one PositionedScan is required")
 
+    if room_size_xyz is None:
+        if sonar_report and sonar_report.get("inferred_room_xyz_m"):
+            r = sonar_report["inferred_room_xyz_m"]
+            room_size_xyz = (float(r[0]), float(r[1]), float(r[2]))
+        else:
+            room_size_xyz = (5.0, 4.5, 2.7)
+
     distinct_positions = {sc.position_xyz for sc in scans}
     can_trilaterate = len(distinct_positions) >= 3
-    mode = "trilaterated_3d" if can_trilaterate else "single_node_radial_shells"
+    has_sonar = bool(sonar_report and sonar_report.get("reflectors"))
+    if can_trilaterate:
+        mode = "trilaterated_3d"
+    elif has_sonar:
+        mode = "single_node_acoustic_plus_rf"
+    else:
+        mode = "single_node_radial_shells"
 
     emitters: list[MappedEmitter3D] = []
 
@@ -594,18 +610,28 @@ def build_spatial3d_scene(
     voxels = build_rf_voxel_field(scans, room_size_xyz=room_size_xyz) if len(scans) >= 2 else []
     latest = scans[-1]
 
+    if can_trilaterate:
+        honesty_note = "True 3D trilaterated coordinates solved from >=3 positioned receiver anchors."
+    elif has_sonar:
+        honesty_note = (
+            "Stationary single-device fusion: cyan wall/ceiling reflector arcs and room volume/RT60 are "
+            "PHYSICALLY MEASURED via active acoustic RIR echolocation + dual-mic TDOA (zero audio saved). "
+            "Wi-Fi/BLE dots show log-distance radial shells + link-graph correlations (RF bearing remains unmeasured)."
+        )
+    else:
+        honesty_note = (
+            "Single stationary laptop: radial distances are log-distance estimates from RSSI; "
+            "angles/bearings and walls are NOT measured by scalar RSSI. Run `--with-sonar` for active "
+            "acoustic wall distances or capture >=3 positioned spots for 3D RF trilateration."
+        )
+
     return {
         "schema_version": "1.0",
         "created_utc": utc_now_iso(),
         "mode": mode,
         "bearing_measured": can_trilaterate,
-        "honesty_note": (
-            "True 3D trilaterated coordinates solved from >=3 positioned receiver anchors."
-            if can_trilaterate
-            else "Single stationary laptop: radial distances are log-distance estimates from RSSI; "
-            "angles/bearings and walls are NOT measured by scalar RSSI. Capture >=3 positioned spots "
-            "(`shimmersense map3d capture --spot <name> --xyz x,y,z`) to unlock real 3D trilateration."
-        ),
+        "acoustic_measured": has_sonar,
+        "honesty_note": honesty_note,
         "room_size_xyz": list(room_size_xyz),
         "receivers": [
             {
@@ -619,12 +645,17 @@ def build_spatial3d_scene(
         "latest_mimo": latest.wifi_mimo,
         "emitters": [asdict(e) for e in emitters],
         "voxels": voxels,
+        "sonar": sonar_report,
+        "link_graph": link_graph,
+        "multiband": multiband,
         "summary": {
             "receiver_count": len(scans),
             "wifi_ap_count": sum(1 for e in emitters if e.kind != "ble"),
             "ble_count": sum(1 for e in emitters if e.kind == "ble"),
             "very_close_ble": sum(1 for e in emitters if e.kind == "ble" and e.tier == "very_close"),
             "same_room_ble": sum(1 for e in emitters if e.kind == "ble" and e.tier == "same_room"),
+            "acoustic_reflectors": len(sonar_report.get("reflectors", [])) if sonar_report else 0,
+            "link_graph_edges": len(link_graph.get("edges", [])) if link_graph else 0,
         },
     }
 
@@ -676,13 +707,24 @@ async def capture_positioned_scan(
 
 
 def render_spatial3d_html(scene: dict[str, Any]) -> str:
-    """Render a self-contained, theme-aware interactive 3D RF spatial viewer."""
+    """Render a self-contained, theme-aware interactive 3D Acoustic + RF spatial viewer."""
     scene_json = json.dumps(scene, separators=(",", ":"))
     is_trilaterated = bool(scene.get("bearing_measured"))
-    mode_badge = "3D TRILATERATED" if is_trilaterated else "RADIAL SHELLS (1 NODE)"
-    badge_bg = "var(--success, #2ea043)" if is_trilaterated else "var(--warning, #d29922)"
+    has_sonar = bool(scene.get("acoustic_measured"))
+    if is_trilaterated:
+        mode_badge = "3D TRILATERATED"
+        badge_bg = "var(--success, #2ea043)"
+    elif has_sonar:
+        mode_badge = "ACOUSTIC WALLS + RF 3D (1 DEVICE)"
+        badge_bg = "var(--info, #39c5cf)"
+    else:
+        mode_badge = "RADIAL SHELLS (1 NODE)"
+        badge_bg = "var(--warning, #d29922)"
+
     s = scene.get("summary", {})
     mimo = scene.get("latest_mimo", {})
+    sonar = scene.get("sonar") or {}
+    mb = scene.get("multiband") or {}
     c0 = mimo.get("wifi_chain0_mean")
     c1 = mimo.get("wifi_chain1_mean")
     cd = mimo.get("wifi_chain_diff_mean")
@@ -692,13 +734,31 @@ def render_spatial3d_html(scene: dict[str, Any]) -> str:
         if all(isinstance(v, (int, float)) for v in (c0, c1, cd, bcn))
         else "Single-chain or unavailable"
     )
+    room_dims = scene.get("room_size_xyz", [5.0, 4.5, 2.7])
+    room_str = f"{room_dims[0]:.1f} × {room_dims[1]:.1f} × {room_dims[2]:.1f} m"
+    rt60_val = sonar.get("rt60_s")
+    vol_val = sonar.get("inferred_volume_m3")
+    rt_str = f"{rt60_val:.2f}s / ~{vol_val:.0f}m³" if rt60_val and vol_val else "—"
+    iso_db = mb.get("inter_unit_isolation_db")
+    iso_str = f"{iso_db:.0f} dB" if isinstance(iso_db, (int, float)) else "—"
+
+    echogram_section = ""
+    if has_sonar:
+        echogram_section = """
+  <div class="echo-box">
+    <div class="echo-head">
+      <span class="stat-k">Acoustic Room Impulse Response (RIR) Echogram · 0–7 m (Measured Physical Echoes)</span>
+      <span class="sub" id="echoMeta"></span>
+    </div>
+    <canvas id="echoCanvas" width="700" height="115"></canvas>
+  </div>"""
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Shimmersense 3D RF Spatial Map</title>
+<title>Shimmersense 3D Room Spatial Map</title>
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{ margin: 0; padding: 0; font-family: var(--font-sans, system-ui, -apple-system, sans-serif); color: var(--foreground, #e6edf3); }}
@@ -712,16 +772,19 @@ def render_spatial3d_html(scene: dict[str, Any]) -> str:
   .btn {{ background: var(--secondary, #1c2433); color: var(--foreground, #e6edf3); border: 1px solid var(--border, #2b364a); border-radius: 6px; padding: 4px 9px; font-size: 11px; cursor: pointer; font-family: inherit; }}
   .btn.active {{ border-color: var(--accent, #58a6ff); color: var(--accent, #58a6ff); }}
   .stage-box {{ position: relative; background: var(--card, #111622); border: 1px solid var(--border, #263042); border-radius: var(--radius, 10px); overflow: hidden; }}
-  canvas {{ display: block; width: 100%; height: 420px; cursor: grab; }}
-  canvas:active {{ cursor: grabbing; }}
-  .hud {{ position: absolute; left: 10px; bottom: 10px; background: rgba(11,14,20,0.82); border: 1px solid var(--border, #263042); border-radius: 8px; padding: 8px 10px; font-size: 11px; max-width: 300px; pointer-events: none; }}
+  #c {{ display: block; width: 100%; height: 400px; cursor: grab; }}
+  #c:active {{ cursor: grabbing; }}
+  .echo-box {{ background: var(--card, #131823); border: 1px solid var(--border, #263042); border-radius: var(--radius, 10px); padding: 10px 12px; }}
+  .echo-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }}
+  #echoCanvas {{ display: block; width: 100%; height: 115px; }}
+  .hud {{ position: absolute; left: 10px; bottom: 10px; background: rgba(11,14,20,0.86); border: 1px solid var(--border, #263042); border-radius: 8px; padding: 8px 10px; font-size: 11px; max-width: 320px; pointer-events: none; }}
   .hud code {{ font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--chart-1, #58a6ff); }}
-  .legend {{ display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--muted-foreground, #8b949e); padding: 0 2px; }}
+  .legend {{ display: flex; flex-wrap: wrap; gap: 11px; font-size: 11px; color: var(--muted-foreground, #8b949e); padding: 0 2px; }}
   .dot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }}
-  .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; }}
-  .stat {{ background: var(--card, #131823); border: 1px solid var(--border, #263042); border-radius: var(--radius, 8px); padding: 10px 12px; }}
+  .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }}
+  .stat {{ background: var(--card, #131823); border: 1px solid var(--border, #263042); border-radius: var(--radius, 8px); padding: 9px 11px; }}
   .stat-k {{ font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted-foreground, #8b949e); }}
-  .stat-v {{ font-size: 16px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }}
+  .stat-v {{ font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }}
   .note {{ font-size: 11px; color: var(--muted-foreground, #8b949e); padding: 8px 12px; background: var(--card, #131823); border: 1px solid var(--border, #263042); border-radius: var(--radius, 8px); line-height: 1.45; }}
 </style>
 </head>
@@ -730,39 +793,42 @@ def render_spatial3d_html(scene: dict[str, Any]) -> str:
   <div class="top">
     <div>
       <div class="title-row">
-        <span class="title">Shimmersense 3D RF Spatial Map</span>
+        <span class="title">Shimmersense 3D Room &amp; RF Map</span>
         <span class="badge">{mode_badge}</span>
       </div>
       <div class="sub">{mimo_str}</div>
     </div>
     <div class="controls">
+      <button class="btn active" id="btnSonar" onclick="toggleLayer('sonar')">Acoustic Walls</button>
       <button class="btn active" id="btnWifi" onclick="toggleLayer('wifi')">Wi-Fi APs</button>
       <button class="btn active" id="btnBle" onclick="toggleLayer('ble')">BLE Mesh</button>
-      <button class="btn active" id="btnShells" onclick="toggleLayer('shells')">Shells / Room</button>
+      <button class="btn active" id="btnGraph" onclick="toggleLayer('graph')">Link Graph</button>
+      <button class="btn active" id="btnShells" onclick="toggleLayer('shells')">Room Box</button>
       <button class="btn active" id="btnSpin" onclick="toggleSpin()">Auto-Orbit</button>
-      <button class="btn" onclick="resetCam()">Reset View</button>
+      <button class="btn" onclick="resetCam()">Reset</button>
     </div>
   </div>
 
   <div class="stage-box">
-    <canvas id="c" width="700" height="420"></canvas>
-    <div class="hud" id="hud">Drag to orbit · Scroll to zoom · Hover any RF node to inspect</div>
+    <canvas id="c" width="700" height="400"></canvas>
+    <div class="hud" id="hud">Drag to orbit · Scroll to zoom · Hover any wall echo or RF node</div>
   </div>
 
   <div class="legend">
-    <span><span class="dot" style="background:#58a6ff"></span>Receiver (Laptop)</span>
-    <span><span class="dot" style="background:#3fb950"></span>Associated 5 GHz AP</span>
-    <span><span class="dot" style="background:#a371f7"></span>Neighbor Wi-Fi APs</span>
-    <span><span class="dot" style="background:#f78166"></span>Very Close BLE (&gt;-55 dBm)</span>
-    <span><span class="dot" style="background:#e3b341"></span>Same-Room BLE (-55..-70)</span>
-    <span><span class="dot" style="background:#6e7681"></span>Nearby / Distant BLE</span>
+    <span><span class="dot" style="background:#58a6ff"></span>Laptop</span>
+    <span><span class="dot" style="background:#39c5cf"></span>Measured Acoustic Echo</span>
+    <span><span class="dot" style="background:#3fb950"></span>Associated AP</span>
+    <span><span class="dot" style="background:#a371f7"></span>Neighbor APs</span>
+    <span><span class="dot" style="background:#f78166"></span>Close BLE</span>
+    <span><span class="dot" style="background:#e3b341"></span>Same-Room BLE</span>
   </div>
-
+{echogram_section}
   <div class="stats">
-    <div class="stat"><div class="stat-k">Wi-Fi APs Mapped</div><div class="stat-v">{s.get('wifi_ap_count', 0)}</div></div>
-    <div class="stat"><div class="stat-k">BLE Nodes Mapped</div><div class="stat-v">{s.get('ble_count', 0)}</div></div>
-    <div class="stat"><div class="stat-k">Same-Room BLE</div><div class="stat-v">{s.get('very_close_ble', 0) + s.get('same_room_ble', 0)}</div></div>
-    <div class="stat"><div class="stat-k">Receiver Anchors</div><div class="stat-v">{s.get('receiver_count', 1)}</div></div>
+    <div class="stat"><div class="stat-k">Est. Room Box</div><div class="stat-v">{room_str}</div></div>
+    <div class="stat"><div class="stat-k">RT60 / Volume</div><div class="stat-v">{rt_str}</div></div>
+    <div class="stat"><div class="stat-k">Acoustic Echoes</div><div class="stat-v">{s.get('acoustic_reflectors', 0)}</div></div>
+    <div class="stat"><div class="stat-k">Wall Isolation</div><div class="stat-v">{iso_str}</div></div>
+    <div class="stat"><div class="stat-k">RF Link Edges</div><div class="stat-v">{s.get('link_graph_edges', 0)}</div></div>
   </div>
 
   <div class="note" id="noteBox"></div>
@@ -776,9 +842,9 @@ const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 const hud = document.getElementById('hud');
 
-const layers = {{ wifi: true, ble: true, shells: true }};
+const layers = {{ sonar: true, wifi: true, ble: true, graph: true, shells: true }};
 let autoSpin = true;
-let yaw = 0.65, pitch = 0.42, zoom = 26;
+let yaw = 0.65, pitch = 0.44, zoom = 32;
 let dragging = false, lastX = 0, lastY = 0;
 let hovered = null;
 let projectedNodes = [];
@@ -787,21 +853,22 @@ function resize() {{
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = Math.max(300, Math.floor(rect.width * dpr));
-  canvas.height = Math.floor(420 * dpr);
+  canvas.height = Math.floor(400 * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawEchogram();
 }}
 window.addEventListener('resize', resize);
-resize();
 
 function toggleLayer(k) {{
   layers[k] = !layers[k];
-  document.getElementById(k === 'wifi' ? 'btnWifi' : k === 'ble' ? 'btnBle' : 'btnShells').classList.toggle('active', layers[k]);
+  const map = {{ sonar: 'btnSonar', wifi: 'btnWifi', ble: 'btnBle', graph: 'btnGraph', shells: 'btnShells' }};
+  document.getElementById(map[k]).classList.toggle('active', layers[k]);
 }}
 function toggleSpin() {{
   autoSpin = !autoSpin;
   document.getElementById('btnSpin').classList.toggle('active', autoSpin);
 }}
-function resetCam() {{ yaw = 0.65; pitch = 0.42; zoom = 26; }}
+function resetCam() {{ yaw = 0.65; pitch = 0.44; zoom = 32; }}
 
 canvas.addEventListener('pointerdown', (e) => {{
   dragging = true; autoSpin = false;
@@ -824,26 +891,31 @@ window.addEventListener('pointermove', (e) => {{
     if (d < bestD) {{ bestD = d; best = p; }}
   }}
   hovered = best;
-  if (best) {{
+  if (best && best.kind === 'reflector') {{
+    const r = best.node;
+    hud.innerHTML = `<code>Echo #${{r.index}} (${{r.surface_hint}})</code><br>` +
+      `Measured distance: <b>${{r.distance_m}} m</b> · Azimuth: <b>${{r.azimuth_deg}}°</b> (${{r.side}})<br>` +
+      `SNR: <b>${{r.snr_db}} dB</b> · TDOA: ${{r.tdoa_us}} μs · L/R spk: ${{r.lr_speaker_db}} dB<br>` +
+      `<span style="color:#39c5cf">Physically measured via ${{r.band}} RIR sonar</span>`;
+  }} else if (best) {{
     const n = best.node;
     const vendor = n.vendor ? ` (${{n.vendor}})` : '';
     const freq = n.freq_mhz ? ` · ${{n.freq_mhz}} MHz` : '';
-    const modeTxt = n.position_mode === 'trilaterated' ? 'Trilaterated 3D' : 'Radial shell only (bearing unknown)';
+    const modeTxt = n.position_mode === 'trilaterated' ? 'Trilaterated 3D' : 'Radial shell only (RF bearing unknown)';
     hud.innerHTML = `<code>${{n.emitter_id}}</code>${{vendor}}<br>` +
       `${{n.kind}} · <b>${{n.rssi_dbm}} dBm</b>${{freq}}<br>` +
       `Est. radius: <b>${{n.distance_m}}m</b> (±${{n.uncertainty_m}}m) · ${{n.packet_count}} pkts<br>` +
       `<span style="color:#8b949e">${{modeTxt}}</span>`;
   }} else {{
-    hud.textContent = 'Drag to orbit · Scroll to zoom · Hover any RF node to inspect';
+    hud.textContent = 'Drag to orbit · Scroll to zoom · Hover any wall echo or RF node';
   }}
 }});
 canvas.addEventListener('wheel', (e) => {{
   e.preventDefault();
-  zoom = Math.max(8, Math.min(75, zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+  zoom = Math.max(8, Math.min(80, zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
 }}, {{ passive: false }});
 
 function project(x, y, z, w, h) {{
-  // Center z around room mid-height (~1.0m)
   const cz = z - 1.0;
   const cy = Math.cos(yaw), sy = Math.sin(yaw);
   const cp = Math.cos(pitch), sp = Math.sin(pitch);
@@ -851,11 +923,11 @@ function project(x, y, z, w, h) {{
   const y1 = x * sy + y * cy;
   const y2 = y1 * cp - cz * sp;
   const z2 = y1 * sp + cz * cp;
-  const camDist = 28;
+  const camDist = 26;
   const persp = camDist / Math.max(4, camDist - y2);
   return {{
     sx: w * 0.5 + x1 * zoom * persp,
-    sy: h * 0.54 - z2 * zoom * persp,
+    sy: h * 0.55 - z2 * zoom * persp,
     depth: y2,
     scale: persp,
   }};
@@ -897,6 +969,105 @@ function drawRing(radius, z, w, h, color, label) {{
   ctx.restore();
 }}
 
+function drawReflectorPatch(r, w, h) {{
+  const [cx, cy, cz] = r.position_xyz;
+  const az = (r.azimuth_deg || 0) * Math.PI / 180;
+  // Build a translucent planar wall/ceiling patch oriented tangent to the echo ray
+  const isCeil = r.surface_hint === 'ceiling_or_front_wall';
+  const pw = Math.min(1.6, Math.max(0.6, r.distance_m * 0.45));
+  const ph = isCeil ? pw : 1.1;
+  let pts;
+  if (isCeil) {{
+    pts = [[cx-pw, cy-pw, cz], [cx+pw, cy-pw, cz], [cx+pw, cy+pw, cz], [cx-pw, cy+pw, cz]];
+  }} else {{
+    const tx = Math.cos(az) * pw * 0.65;
+    const ty = -Math.sin(az) * pw * 0.65;
+    pts = [
+      [cx-tx, cy-ty, Math.max(0.1, cz-ph*0.55)],
+      [cx+tx, cy+ty, Math.max(0.1, cz-ph*0.55)],
+      [cx+tx, cy+ty, cz+ph*0.55],
+      [cx-tx, cy-ty, cz+ph*0.55],
+    ];
+  }}
+  const p2d = pts.map(pt => project(pt[0], pt[1], pt[2], w, h));
+  ctx.save();
+  ctx.fillStyle = 'rgba(57,197,207,0.16)';
+  ctx.strokeStyle = 'rgba(57,197,207,0.75)';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  p2d.forEach((p, idx) => idx === 0 ? ctx.moveTo(p.sx, p.sy) : ctx.lineTo(p.sx, p.sy));
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}}
+
+function drawEchogram() {{
+  const ec = document.getElementById('echoCanvas');
+  if (!ec || !SCENE.sonar) return;
+  const band = (SCENE.sonar.broadband && SCENE.sonar.broadband.usable) ? SCENE.sonar.broadband : SCENE.sonar.ultrasonic;
+  if (!band || !band.echogram_dist_m || !band.echogram_dist_m.length) return;
+  const meta = document.getElementById('echoMeta');
+  if (meta) {{
+    const u = SCENE.sonar.ultrasonic;
+    const uTxt = u ? `Ultrasonic 17-21.5kHz: ${{u.usable ? u.direct_snr_db + ' dB SNR' : 'rolled off (' + u.direct_snr_db + ' dB)'}}` : '';
+    meta.textContent = `Broadband ${{band.f_start_hz/1000}}-${{band.f_end_hz/1000}}kHz: ${{band.direct_snr_db}} dB SNR · ${{uTxt}}`;
+  }}
+  const rect = ec.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(300, rect.width || 680), h = 115;
+  ec.width = Math.floor(w * dpr);
+  ec.height = Math.floor(h * dpr);
+  const g = ec.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const padL = 34, padR = 12, padT = 10, padB = 22;
+  const pw = w - padL - padR, ph = h - padT - padB;
+  const ds = band.echogram_dist_m, dbs = band.echogram_db;
+  const maxD = ds[ds.length - 1] || 7.0;
+  const minDb = -55, maxDb = 0;
+
+  // Grid lines
+  g.strokeStyle = 'rgba(139,148,158,0.16)';
+  g.fillStyle = 'rgba(139,148,158,0.8)';
+  g.font = '10px ui-monospace, monospace';
+  for (let m = 0; m <= Math.floor(maxD); m++) {{
+    const x = padL + (m / maxD) * pw;
+    g.beginPath(); g.moveTo(x, padT); g.lineTo(x, padT + ph); g.stroke();
+    g.fillText(`${{m}}m`, x - 6, h - 6);
+  }}
+  for (const db of [0, -25, -50]) {{
+    const y = padT + ((maxDb - db) / (maxDb - minDb)) * ph;
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(padL + pw, y); g.stroke();
+    g.fillText(`${{db}}`, 4, y + 3);
+  }}
+
+  // Echogram curve
+  g.strokeStyle = '#39c5cf';
+  g.lineWidth = 1.6;
+  g.beginPath();
+  ds.forEach((d, i) => {{
+    const x = padL + (d / maxD) * pw;
+    const clamped = Math.max(minDb, Math.min(maxDb, dbs[i]));
+    const y = padT + ((maxDb - clamped) / (maxDb - minDb)) * ph;
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }});
+  g.stroke();
+
+  // Detected reflector peak markers (stagger label heights to avoid overlap)
+  (SCENE.sonar.reflectors || []).forEach((r, idx) => {{
+    const x = padL + (r.distance_m / maxD) * pw;
+    g.strokeStyle = 'rgba(247,129,102,0.85)';
+    g.setLineDash([2, 2]);
+    g.beginPath(); g.moveTo(x, padT); g.lineTo(x, padT + ph); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = '#f78166';
+    const ly = padT + (idx % 2 === 0 ? 10 : 22);
+    g.fillText(`${{r.distance_m}}m`, x + 2, ly);
+  }});
+}}
+
 function emitterColor(e) {{
   if (e.kind === 'wifi_associated') return '#3fb950';
   if (e.kind === 'wifi_ap') return '#a371f7';
@@ -907,12 +1078,11 @@ function emitterColor(e) {{
 
 function renderFrame() {{
   const rect = canvas.getBoundingClientRect();
-  const w = rect.width || 700, h = 420;
+  const w = rect.width || 700, h = 400;
   ctx.clearRect(0, 0, w, h);
 
-  if (autoSpin) yaw += 0.004;
+  if (autoSpin) yaw += 0.0038;
 
-  // Floor grid & reference room box
   if (layers.shells) {{
     const [rx, ry, rz] = SCENE.room_size_xyz;
     const hx = rx / 2, hy = ry / 2;
@@ -922,103 +1092,102 @@ function renderFrame() {{
     ];
     const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
     for (const [i,j] of edges) {{
-      drawLine3D(corners[i], corners[j], w, h, 'rgba(88,166,255,0.18)', 1, [4, 4]);
+      drawLine3D(corners[i], corners[j], w, h, 'rgba(57,197,207,0.26)', 1, [4, 4]);
     }}
-    // Radial distance shells on floor plane
-    drawRing(1.5, 0, w, h, 'rgba(247,129,102,0.22)', '1.5m');
-    drawRing(3.5, 0, w, h, 'rgba(227,179,65,0.20)', '3.5m');
-    drawRing(7.0, 0, w, h, 'rgba(163,113,247,0.18)', '7m');
-    drawRing(14.0, 0, w, h, 'rgba(110,118,129,0.14)', '14m');
+    drawRing(1.5, 0, w, h, 'rgba(247,129,102,0.20)', '1.5m');
+    drawRing(3.5, 0, w, h, 'rgba(227,179,65,0.18)', '3.5m');
+    drawRing(7.0, 0, w, h, 'rgba(163,113,247,0.14)', '7m');
   }}
 
-  // Draw volumetric voxels if multi-spot capture exists
-  for (const v of (SCENE.voxels || [])) {{
-    const p = project(v.xyz[0], v.xyz[1], v.xyz[2], w, h);
-    const norm = Math.max(0, Math.min(1, (v.rssi_dbm + 80) / 40));
-    ctx.fillStyle = `rgba(88,166,255,${{(0.08 + norm * 0.22).toFixed(2)}})`;
-    ctx.beginPath();
-    ctx.arc(p.sx, p.sy, 4 * p.scale, 0, Math.PI * 2);
-    ctx.fill();
+  const recOrigin = SCENE.receivers && SCENE.receivers[0] ? SCENE.receivers[0].xyz : [0,0,0.85];
+  const emitterMap = {{}};
+  for (const e of (SCENE.emitters || [])) emitterMap[e.emitter_id] = e;
+
+  // Draw RF Link-Graph correlation edges
+  if (layers.graph && SCENE.link_graph && SCENE.link_graph.edges) {{
+    for (const edge of SCENE.link_graph.edges) {{
+      const ea = emitterMap[edge.source];
+      const eb = emitterMap[edge.target];
+      const pa = ea ? ea.position_xyz : (edge.source.startsWith('wifi:') ? recOrigin : null);
+      const pb = eb ? eb.position_xyz : (edge.target.startsWith('wifi:') ? recOrigin : null);
+      if (pa && pb) {{
+        const alpha = Math.min(0.65, Math.abs(edge.correlation) * 0.7);
+        const col = edge.correlation > 0 ? `rgba(227,179,65,${{alpha.toFixed(2)}})` : `rgba(248,81,73,${{alpha.toFixed(2)}})`;
+        drawLine3D(pa, pb, w, h, col, 1.3, [2, 3]);
+      }}
+    }}
   }}
 
-  // Collect drawable nodes and depth-sort back-to-front
   const drawList = [];
   for (const r of (SCENE.receivers || [])) {{
-    const p = project(r.xyz[0], r.xyz[1], r.xyz[2], w, h);
-    drawList.push({{ type: 'receiver', p, data: r }});
+    drawList.push({{ type: 'receiver', p: project(r.xyz[0], r.xyz[1], r.xyz[2], w, h), data: r }});
+  }}
+  if (layers.sonar && SCENE.sonar && SCENE.sonar.reflectors) {{
+    for (const ref of SCENE.sonar.reflectors) {{
+      const [x, y, z] = ref.position_xyz;
+      drawList.push({{ type: 'reflector', p: project(x, y, z, w, h), data: ref }});
+    }}
   }}
   for (const e of (SCENE.emitters || [])) {{
     if (e.kind === 'ble' && !layers.ble) continue;
     if (e.kind !== 'ble' && !layers.wifi) continue;
     const [x, y, z] = e.position_xyz;
-    const p = project(x, y, z, w, h);
-    drawList.push({{ type: 'emitter', p, data: e }});
+    drawList.push({{ type: 'emitter', p: project(x, y, z, w, h), data: e }});
   }}
   drawList.sort((a, b) => a.p.depth - b.p.depth);
 
   projectedNodes = [];
-  const recOrigin = SCENE.receivers && SCENE.receivers[0] ? SCENE.receivers[0].xyz : [0,0,0.85];
-
   for (const item of drawList) {{
     if (item.type === 'receiver') {{
       const r = item.data;
-      // Drop stem to floor
       drawLine3D(r.xyz, [r.xyz[0], r.xyz[1], 0], w, h, 'rgba(88,166,255,0.45)', 1.5);
-      // 2x2 MIMO differential antenna visual bars
-      const c0 = r.wifi_mimo && r.wifi_mimo.wifi_chain0_mean;
-      const c1 = r.wifi_mimo && r.wifi_mimo.wifi_chain1_mean;
-      if (typeof c0 === 'number' && typeof c1 === 'number') {{
-        const l0 = Math.max(0.4, (c0 + 80) / 25);
-        const l1 = Math.max(0.4, (c1 + 80) / 25);
-        drawLine3D(r.xyz, [r.xyz[0] - l0 * 0.5, r.xyz[1] + 0.3, r.xyz[2]], w, h, 'rgba(88,166,255,0.7)', 2);
-        drawLine3D(r.xyz, [r.xyz[0] + l1 * 0.5, r.xyz[1] + 0.3, r.xyz[2]], w, h, 'rgba(63,185,80,0.8)', 2);
-      }}
       ctx.fillStyle = '#58a6ff';
       ctx.beginPath();
       ctx.arc(item.p.sx, item.p.sy, 6.5 * item.p.scale, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.fillStyle = '#e6edf3';
-      ctx.font = 'bold 11px ui-monospace, monospace';
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = '#e6edf3'; ctx.font = 'bold 11px ui-monospace, monospace';
       ctx.fillText(r.spot || r.device_id, item.p.sx + 9, item.p.sy + 3);
+    }} else if (item.type === 'reflector') {{
+      const ref = item.data;
+      drawReflectorPatch(ref, w, h);
+      drawLine3D(recOrigin, ref.position_xyz, w, h, 'rgba(57,197,207,0.42)', 1.2, [3, 3]);
+      ctx.fillStyle = '#39c5cf';
+      ctx.beginPath();
+      ctx.arc(item.p.sx, item.p.sy, 5 * item.p.scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.fillStyle = '#9be9f0'; ctx.font = '10px ui-monospace, monospace';
+      ctx.fillText(`${{ref.side[0].toUpperCase()}} ${{ref.distance_m}}m`, item.p.sx + 7, item.p.sy + 3);
+      projectedNodes.push({{ sx: item.p.sx, sy: item.p.sy, kind: 'reflector', node: ref }});
     }} else {{
       const e = item.data;
       const col = emitterColor(e);
-      const isHot = hovered && hovered.node.emitter_id === e.emitter_id;
-      // Drop stem to floor for nearby / associated nodes
-      if (e.kind === 'wifi_associated' || e.tier === 'very_close' || e.tier === 'same_room') {{
-        drawLine3D(e.position_xyz, [e.position_xyz[0], e.position_xyz[1], 0], w, h, 'rgba(255,255,255,0.10)', 1);
-      }}
+      const isHot = hovered && hovered.kind === 'emitter' && hovered.node.emitter_id === e.emitter_id;
       if (e.kind === 'wifi_associated') {{
-        drawLine3D(recOrigin, e.position_xyz, w, h, 'rgba(63,185,80,0.45)', 1.5, [3, 3]);
+        drawLine3D(recOrigin, e.position_xyz, w, h, 'rgba(63,185,80,0.45)', 1.4, [3, 3]);
       }}
-      const baseR = e.kind === 'wifi_associated' ? 6.5 : (e.tier === 'very_close' ? 5.2 : (e.kind === 'wifi_ap' ? 4.4 : 3.4));
+      const baseR = e.kind === 'wifi_associated' ? 6.2 : (e.tier === 'very_close' ? 4.8 : (e.kind === 'wifi_ap' ? 4.2 : 3.2));
       const rad = baseR * item.p.scale * (isHot ? 1.45 : 1.0);
       ctx.fillStyle = col;
-      ctx.globalAlpha = e.tier === 'distant' ? 0.55 : 0.92;
+      ctx.globalAlpha = e.tier === 'distant' ? 0.5 : 0.92;
       ctx.beginPath();
       ctx.arc(item.p.sx, item.p.sy, rad, 0, Math.PI * 2);
       ctx.fill();
       ctx.globalAlpha = 1.0;
       if (isHot || e.kind === 'wifi_associated') {{
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.3; ctx.stroke();
       }}
-      if (e.kind === 'wifi_associated' || (e.tier === 'very_close' && e.vendor)) {{
-        ctx.fillStyle = '#e6edf3';
-        ctx.font = '10px ui-monospace, monospace';
-        const lbl = e.kind === 'wifi_associated' ? `AP ${{e.rssi_dbm}}dBm (~${{e.distance_m}}m)` : `${{e.vendor}} ${{e.rssi_dbm}}dBm`;
-        ctx.fillText(lbl, item.p.sx + rad + 4, item.p.sy + 3);
+      if (e.kind === 'wifi_associated') {{
+        ctx.fillStyle = '#e6edf3'; ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText(`AP ${{e.rssi_dbm}}dBm`, item.p.sx + rad + 4, item.p.sy + 3);
       }}
-      projectedNodes.push({{ sx: item.p.sx, sy: item.p.sy, node: e }});
+      projectedNodes.push({{ sx: item.p.sx, sy: item.p.sy, kind: 'emitter', node: e }});
     }}
   }}
-
   requestAnimationFrame(renderFrame);
 }}
+resize();
 requestAnimationFrame(renderFrame);
 </script>
 </body>

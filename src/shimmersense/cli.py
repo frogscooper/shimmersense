@@ -16,12 +16,15 @@ from shimmersense.collectors import (
 )
 from shimmersense.evaluate import render_ablation_markdown, run_ablation_suite
 from shimmersense.hub import run_hub, run_streamer
+from shimmersense.linkgraph import analyze_multiband_attenuation, build_rf_link_graph
 from shimmersense.privacy import IdentifierHasher
 from shimmersense.probe import render_probe_markdown, run_capability_probe
 from shimmersense.recorder import SessionRecorder
 from shimmersense.schema import SessionContext
+from shimmersense.sonar import run_room_sonar
 from shimmersense.spatial3d import (
     DEFAULT_MAP3D_DB,
+    build_positioned_scan_from_buffers,
     build_spatial3d_scene,
     capture_positioned_scan,
     load_map3d_scans,
@@ -31,6 +34,7 @@ from shimmersense.spatial3d import (
 from shimmersense.sync import DEFAULT_SYNC_PORT, send_sync_ping
 from shimmersense.tier2 import (
     DEFAULT_FINGERPRINT_DB,
+    _collect_live_buffer,
     capture_spot_fingerprint,
     load_fingerprint_db,
     match_spot_fingerprint,
@@ -421,17 +425,39 @@ def _cmd_map3d(args: argparse.Namespace) -> int:
             return 1
         scene = build_spatial3d_scene(scans, room_size_xyz=room_xyz)
     elif args.map_action == "live":
-        scan = asyncio.run(
-            capture_positioned_scan(
-                spot=args.spot,
-                position_xyz=(0.0, 0.0, 0.85),
+        hasher = IdentifierHasher()
+        bufs, dev_info, actual_s = asyncio.run(
+            _collect_live_buffer(
                 duration_s=args.duration,
                 device_id=args.device_id,
                 wifi_interface=args.iface,
                 enable_ble=not args.no_ble,
+                hasher=hasher,
             )
         )
-        scene = build_spatial3d_scene([scan], room_size_xyz=room_xyz)
+        scan = build_positioned_scan_from_buffers(
+            bufs,
+            spot=args.spot,
+            position_xyz=(0.0, 0.0, 0.85),
+            duration_s=actual_s,
+            device_id=dev_info["device_id"],
+        )
+        link_graph = build_rf_link_graph(bufs).to_dict()
+        multiband = analyze_multiband_attenuation(bufs)
+        sonar_dict = None
+        if args.with_sonar:
+            sonar_dict = run_room_sonar(
+                include_ultrasonic=not args.no_ultrasonic,
+                include_broadband=not args.ultrasonic_only,
+                broadband_amplitude=args.volume,
+            ).to_dict()
+        scene = build_spatial3d_scene(
+            [scan],
+            room_size_xyz=None if sonar_dict else room_xyz,
+            sonar_report=sonar_dict,
+            link_graph=link_graph,
+            multiband=multiband,
+        )
     else:
         return 1
 
@@ -454,6 +480,16 @@ def _cmd_map3d(args: argparse.Namespace) -> int:
             indent=2,
         )
     )
+    return 0
+
+
+def _cmd_sonar(args: argparse.Namespace) -> int:
+    report = run_room_sonar(
+        include_ultrasonic=not args.no_ultrasonic,
+        include_broadband=not args.ultrasonic_only,
+        broadband_amplitude=args.volume,
+    )
+    print(json.dumps(report.to_dict(), indent=2))
     return 0
 
 
@@ -615,9 +651,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_m3.add_argument("--room-size", default="5.0,4.5,2.7", help="Reference room dimensions x,y,z in meters.")
     m3_sub = p_m3.add_subparsers(dest="map_action", required=True)
 
-    p_m3_live = m3_sub.add_parser("live", help="Capture a live snapshot and render a 3D radial RF map HTML.")
+    p_m3_live = m3_sub.add_parser("live", help="Capture a live snapshot and render a 3D room/RF map HTML.")
     p_m3_live.add_argument("--spot", default="laptop", help="Receiver label.")
-    p_m3_live.add_argument("--duration", type=float, default=8.0, help="Capture duration in seconds.")
+    p_m3_live.add_argument("--duration", type=float, default=10.0, help="RF capture duration in seconds.")
+    p_m3_live.add_argument("--with-sonar", action="store_true", help="Opt-in active acoustic/ultrasonic room echolocation (in-memory only, zero saved audio).")
+    p_m3_live.add_argument("--ultrasonic-only", action="store_true", help="With --with-sonar, skip audible broadband sweep.")
+    p_m3_live.add_argument("--no-ultrasonic", action="store_true", help="With --with-sonar, skip ultrasonic chirp.")
+    p_m3_live.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude 0.05..0.40 (default 0.14).")
     p_m3_live.add_argument("--output", default="data/room_map3d.html", help="Output interactive HTML path.")
     p_m3_live.add_argument("--output-json", help="Optional path to save scene JSON.")
     p_m3_live.add_argument("--device-id", help="Override device identifier label.")
@@ -639,6 +679,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     m3_sub.add_parser("list", help="List stored positioned 3D scans.")
     p_m3.set_defaults(func=_cmd_map3d)
+
+    p_sonar = sub.add_parser("sonar", help="Opt-in active acoustic + ultrasonic room echolocation (in-memory only).")
+    p_sonar.add_argument("--ultrasonic-only", action="store_true", help="Skip audible broadband sweep.")
+    p_sonar.add_argument("--no-ultrasonic", action="store_true", help="Skip ultrasonic chirp.")
+    p_sonar.add_argument("--volume", type=float, default=0.14, help="Broadband chirp amplitude 0.05..0.40.")
+    p_sonar.set_defaults(func=_cmd_sonar)
 
     return parser
 
