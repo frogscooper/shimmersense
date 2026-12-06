@@ -6,7 +6,12 @@ No custom SDRs, no ESP32 CSI boards, no cameras, and no admin/root hacks require
 
 ## Status
 
-**Phase 1 in progress.** The unified `v1.0` telemetry schema, privacy-by-design identifier hashing, Linux (`iw` + BlueZ + `hwmon`) and Windows (`wlanapi.dll` + WinRT BLE) collectors, capability/rate probe, session recorder, and session validator are implemented and tested. Initial Linux capability and effective-rate measurements are documented in [docs/CAPABILITIES.md](docs/CAPABILITIES.md); Windows probe measurements and the Android logger are next.
+**Phase 1–3 foundation active.** Implemented and tested:
+- Unified `v1.0` telemetry schema, local HMAC-SHA256 privacy hashing, and session/privacy validator.
+- Unprivileged Linux (`iw` + BlueZ + `hwmon`) and Windows (`wlanapi.dll` + WinRT BLE) collectors.
+- Phase 2 collection protocol ([docs/COLLECTION_PROTOCOL.md](docs/COLLECTION_PROTOCOL.md)), interactive live state/event labeling, and LAN UDP clock-sync beacons.
+- Tier 2 **RF environment profiler**, **room & spot fingerprinting**, **live MIMO + BLE path-crossing watcher**, and **leakage-free session/day-held-out ablation harness**.
+- Measured Linux effective update rates are in [docs/CAPABILITIES.md](docs/CAPABILITIES.md); Windows live probe and Android logger are next.
 
 ## Quickstart (Linux & Windows, unprivileged)
 
@@ -14,8 +19,17 @@ No custom SDRs, no ESP32 CSI boards, no cameras, and no admin/root hacks require
 uv sync
 uv run shimmersense info
 uv run shimmersense probe --duration 25 --wifi-hz 25
-uv run shimmersense record --duration 120 --room office --label empty
+
+# Tier 2 live tools
+uv run shimmersense profile --duration 12
+uv run shimmersense fingerprint capture --spot desk_center --duration 15
+uv run shimmersense fingerprint match --duration 10
+uv run shimmersense watch --baseline 10 --window 3 --duration 30
+
+# Phase 2 labeled recording & Phase 3 leakage-free evaluation
+uv run shimmersense record --room office --interactive --sync-port 37890
 uv run shimmersense validate data/sessions/<session_id>
+uv run shimmersense eval --sessions-dir data/sessions
 ```
 
 All MAC addresses, BSSIDs, BLE device addresses, SSIDs, and hostnames are HMAC-SHA256 hashed locally using a salt outside the repository (`~/.config/shimmersense/salt` or `SHIMMERSENSE_SALT`). Run `uv run shimmersense salt-id` to confirm multiple devices share the same local salt without printing it.

@@ -26,6 +26,7 @@ from shimmersense.schema import (
     local_day_str,
     utc_now_iso,
 )
+from shimmersense.sync import listen_sync_pings
 
 
 def make_session_id(device_id: str) -> str:
@@ -124,6 +125,8 @@ class SessionRecorder:
         *,
         duration_s: float | None = None,
         initial_label: str | None = None,
+        interactive: bool = False,
+        sync_port: int | None = None,
         install_signal_handlers: bool = True,
     ) -> SessionManifest:
         """Run all available collectors until duration_s elapses or stop signal arrives."""
@@ -172,6 +175,49 @@ class SessionRecorder:
             asyncio.create_task(c.run(_emit, stop_event, _on_error), name=f"rec-{c.modality}")
             for c in active
         ]
+
+        if sync_port is not None:
+            def _on_sync(payload: dict[str, Any]) -> None:
+                self.emit_marker("sync_ping", extra=payload)
+
+            tasks.append(
+                asyncio.create_task(
+                    listen_sync_pings(port=sync_port, on_sync=_on_sync, stop_event=stop_event),
+                    name="rec-sync-listener",
+                )
+            )
+
+        if interactive:
+            async def _interactive_loop() -> None:
+                import sys
+
+                print(
+                    "Interactive labeling active. Type a state label (e.g. empty, sitting_still, "
+                    "working_at_desk, walking_los, walking_nlos), 'event:<name>', or 'quit':",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                while not stop_event.is_set():
+                    line = await asyncio.to_thread(sys.stdin.readline)
+                    if not line:
+                        stop_event.set()
+                        break
+                    text = line.strip()
+                    if not text:
+                        continue
+                    if text.lower() in {"quit", "exit", "q", "stop"}:
+                        stop_event.set()
+                        break
+                    if text.startswith("event:"):
+                        ev_name = text[len("event:") :].strip()
+                        if ev_name:
+                            self.emit_marker("discrete_event", label=ev_name)
+                            print(f"  [stamped event: {ev_name}]", file=sys.stderr, flush=True)
+                    else:
+                        self.emit_marker("state_change", label=text)
+                        print(f"  [stamped state: {text}]", file=sys.stderr, flush=True)
+
+            tasks.append(asyncio.create_task(_interactive_loop(), name="rec-interactive"))
 
         try:
             if duration_s is not None:

@@ -1,4 +1,4 @@
-"""Command-line interface for Shimmersense Phase 1 probing, recording, and validation."""
+"""Command-line interface for Shimmersense probing, recording, Tier 2 tools, and evaluation."""
 
 from __future__ import annotations
 
@@ -14,10 +14,22 @@ from shimmersense.collectors import (
     build_platform_collectors,
     default_device_id,
 )
+from shimmersense.evaluate import render_ablation_markdown, run_ablation_suite
 from shimmersense.privacy import IdentifierHasher
 from shimmersense.probe import render_probe_markdown, run_capability_probe
 from shimmersense.recorder import SessionRecorder
 from shimmersense.schema import SessionContext
+from shimmersense.sync import DEFAULT_SYNC_PORT, send_sync_ping
+from shimmersense.tier2 import (
+    DEFAULT_FINGERPRINT_DB,
+    capture_spot_fingerprint,
+    load_fingerprint_db,
+    match_spot_fingerprint,
+    render_rf_profile_markdown,
+    run_live_watch,
+    run_rf_profile,
+    save_fingerprint_db,
+)
 from shimmersense.validator import validate_session
 
 
@@ -117,6 +129,8 @@ def _cmd_record(args: argparse.Namespace) -> int:
         recorder.record(
             duration_s=args.duration,
             initial_label=args.label,
+            interactive=args.interactive,
+            sync_port=args.sync_port,
         )
     )
     print(
@@ -137,6 +151,154 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     report = validate_session(Path(args.session_dir))
     print(json.dumps(report.to_dict(), indent=2))
     return 0 if report.valid else 1
+
+
+def _cmd_sync_ping(args: argparse.Namespace) -> int:
+    sent = send_sync_ping(
+        host=args.host,
+        port=args.port,
+        tag=args.tag,
+        count=args.count,
+        interval_s=args.interval,
+    )
+    print(json.dumps({"sent": sent}, indent=2))
+    return 0
+
+
+def _cmd_profile(args: argparse.Namespace) -> int:
+    profile = asyncio.run(
+        run_rf_profile(
+            duration_s=args.duration,
+            device_id=args.device_id,
+            wifi_interface=args.iface,
+            enable_ble=not args.no_ble,
+        )
+    )
+    if args.json:
+        print(json.dumps(profile.to_dict(), indent=2))
+    else:
+        print(render_rf_profile_markdown(profile))
+    if args.output_json:
+        out = Path(args.output_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(profile.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def _cmd_fingerprint(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if args.fp_action == "list":
+        fps = load_fingerprint_db(db_path)
+        summary = [
+            {
+                "spot": f.spot,
+                "day": f.day,
+                "created_utc": f.created_utc,
+                "wifi_aps": len(f.wifi_aps),
+                "ble_anchors": len(f.ble_anchors),
+                "chain_diff_mean": f.wifi_mimo.get("wifi_chain_diff_mean"),
+                "notes": f.notes,
+            }
+            for f in fps
+        ]
+        print(json.dumps({"db": str(db_path), "count": len(fps), "spots": summary}, indent=2))
+        return 0
+
+    if args.fp_action == "capture":
+        fp = asyncio.run(
+            capture_spot_fingerprint(
+                spot=args.spot,
+                duration_s=args.duration,
+                notes=args.notes or "",
+                device_id=args.device_id,
+                wifi_interface=args.iface,
+                enable_ble=not args.no_ble,
+            )
+        )
+        fps = load_fingerprint_db(db_path)
+        fps.append(fp)
+        save_fingerprint_db(fps, db_path)
+        print(
+            json.dumps(
+                {
+                    "saved_to": str(db_path),
+                    "spot": fp.spot,
+                    "day": fp.day,
+                    "wifi_mimo": fp.wifi_mimo,
+                    "wifi_ap_count": len(fp.wifi_aps),
+                    "ble_anchor_count": len(fp.ble_anchors),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.fp_action == "match":
+        fps = load_fingerprint_db(db_path)
+        if not fps:
+            print(
+                f"No fingerprints stored in {db_path}. Run `shimmersense fingerprint capture --spot <name>` first.",
+                file=sys.stderr,
+            )
+            return 1
+        query = asyncio.run(
+            capture_spot_fingerprint(
+                spot="__query__",
+                duration_s=args.duration,
+                device_id=args.device_id,
+                wifi_interface=args.iface,
+                enable_ble=not args.no_ble,
+            )
+        )
+        ranked = match_spot_fingerprint(query, fps)
+        best = ranked[0] if ranked else None
+        margin = (
+            round(ranked[1].composite_distance - ranked[0].composite_distance, 3)
+            if len(ranked) >= 2
+            else None
+        )
+        print(
+            json.dumps(
+                {
+                    "predicted_spot": best.spot if best else None,
+                    "best_distance_db": best.composite_distance if best else None,
+                    "margin_to_second_db": margin,
+                    "ranked": [asdict(c) for c in ranked[:5]],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    return 1
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    asyncio.run(
+        run_live_watch(
+            baseline_s=args.baseline,
+            window_s=args.window,
+            duration_s=args.duration,
+            device_id=args.device_id,
+            wifi_interface=args.iface,
+            enable_ble=not args.no_ble,
+        )
+    )
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    report = run_ablation_suite(
+        Path(args.sessions_dir),
+        window_s=args.window,
+        step_s=args.step,
+        model=args.model,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_ablation_markdown(report))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -178,8 +340,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--device-id", help="Override device identifier label.")
     p_rec.add_argument("--session-id", help="Override generated session ID.")
     p_rec.add_argument("--iface", help="Override Wi-Fi interface name (Linux).")
-    p_rec.add_argument("--wifi-hz", type=float, default=10.0, help="Wi-Fi link poll rate (Hz).")
-    p_rec.add_argument("--survey-hz", type=float, default=1.0, help="Wi-Fi survey poll rate (Hz).")
+    p_rec.add_argument("--wifi-hz", type=float, default=15.0, help="Wi-Fi link poll rate (Hz).")
+    p_rec.add_argument("--survey-hz", type=float, default=0.5, help="Wi-Fi survey poll rate (Hz).")
     p_rec.add_argument("--scan-cache-hz", type=float, default=0.2, help="Cached Wi-Fi scan poll rate (Hz).")
     p_rec.add_argument("--thermal-hz", type=float, default=1.0, help="Thermal hwmon poll rate (Hz).")
     p_rec.add_argument("--no-ble", action="store_true", help="Disable BLE advertisement collector.")
@@ -191,12 +353,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--notes", help="Ambient notes (HVAC, fans, open doors, etc.).")
     p_rec.add_argument("--hardware-notes", help="Optional hardware notes.")
     p_rec.add_argument("--label", help="Initial activity/state label recorded in start/end markers.")
+    p_rec.add_argument("--interactive", action="store_true", help="Type state/event labels live during recording.")
+    p_rec.add_argument("--sync-port", type=int, default=None, help=f"Listen for LAN UDP sync pings (e.g. {DEFAULT_SYNC_PORT}).")
     p_rec.add_argument("--tag", action="append", help="Optional repeatable session tag.")
     p_rec.set_defaults(func=_cmd_record)
 
     p_val = sub.add_parser("validate", help="Validate session schema, continuity, and privacy.")
     p_val.add_argument("session_dir", help="Path to a recorded session directory.")
     p_val.set_defaults(func=_cmd_validate)
+
+    p_sync = sub.add_parser("sync-ping", help="Broadcast LAN UDP sync markers for multi-device alignment.")
+    p_sync.add_argument("--host", default="255.255.255.255", help="Target host or broadcast address.")
+    p_sync.add_argument("--port", type=int, default=DEFAULT_SYNC_PORT, help="UDP sync port.")
+    p_sync.add_argument("--tag", default="sync", help="Marker tag string.")
+    p_sync.add_argument("--count", type=int, default=3, help="Number of sync pulses.")
+    p_sync.add_argument("--interval", type=float, default=0.5, help="Seconds between pulses.")
+    p_sync.set_defaults(func=_cmd_sync_ping)
+
+    p_prof = sub.add_parser("profile", help="Tier 2: Run live RF environment profile & BLE anchor discovery.")
+    p_prof.add_argument("--duration", type=float, default=12.0, help="Profile window in seconds.")
+    p_prof.add_argument("--device-id", help="Override device identifier label.")
+    p_prof.add_argument("--iface", help="Override Wi-Fi interface name (Linux).")
+    p_prof.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+    p_prof.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
+    p_prof.add_argument("--output-json", help="Optional path to save JSON profile.")
+    p_prof.set_defaults(func=_cmd_profile)
+
+    p_fp = sub.add_parser("fingerprint", help="Tier 2: Capture, list, or match room/spot RF fingerprints.")
+    p_fp.add_argument("--db", default=str(DEFAULT_FINGERPRINT_DB), help="Path to local fingerprint DB JSON.")
+    fp_sub = p_fp.add_subparsers(dest="fp_action", required=True)
+
+    p_fp_cap = fp_sub.add_parser("capture", help="Capture and store a named spot RF fingerprint.")
+    p_fp_cap.add_argument("--spot", required=True, help="Spot name (e.g., desk_center, window_sill).")
+    p_fp_cap.add_argument("--duration", type=float, default=12.0, help="Capture duration in seconds.")
+    p_fp_cap.add_argument("--notes", help="Optional placement notes.")
+    p_fp_cap.add_argument("--device-id", help="Override device identifier label.")
+    p_fp_cap.add_argument("--iface", help="Override Wi-Fi interface name (Linux).")
+    p_fp_cap.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+
+    p_fp_match = fp_sub.add_parser("match", help="Capture a live snapshot and match against stored spots.")
+    p_fp_match.add_argument("--duration", type=float, default=10.0, help="Query duration in seconds.")
+    p_fp_match.add_argument("--device-id", help="Override device identifier label.")
+    p_fp_match.add_argument("--iface", help="Override Wi-Fi interface name (Linux).")
+    p_fp_match.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+
+    fp_sub.add_parser("list", help="List stored spot fingerprints.")
+    p_fp.set_defaults(func=_cmd_fingerprint)
+
+    p_watch = sub.add_parser("watch", help="Tier 2: Live MIMO + BLE path-crossing disturbance monitor.")
+    p_watch.add_argument("--baseline", type=float, default=10.0, help="Initial calm baseline seconds.")
+    p_watch.add_argument("--window", type=float, default=3.0, help="Live sliding window seconds.")
+    p_watch.add_argument("--duration", type=float, default=30.0, help="Total watch seconds after baseline.")
+    p_watch.add_argument("--device-id", help="Override device identifier label.")
+    p_watch.add_argument("--iface", help="Override Wi-Fi interface name (Linux).")
+    p_watch.add_argument("--no-ble", action="store_true", help="Disable BLE scanning.")
+    p_watch.set_defaults(func=_cmd_watch)
+
+    p_eval = sub.add_parser("eval", help="Phase 3: Run leakage-free session & day-held-out ablation suite.")
+    p_eval.add_argument("--sessions-dir", default="data/sessions", help="Root folder containing recorded sessions.")
+    p_eval.add_argument("--window", type=float, default=5.0, help="Feature window seconds.")
+    p_eval.add_argument("--step", type=float, default=2.5, help="Window stride seconds.")
+    p_eval.add_argument("--model", choices=["nearest_centroid", "knn"], default="nearest_centroid", help="Baseline classifier.")
+    p_eval.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
+    p_eval.set_defaults(func=_cmd_eval)
 
     return parser
 

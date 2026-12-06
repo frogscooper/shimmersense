@@ -229,6 +229,7 @@ __marimo__/
 data/raw/
 data/sessions/
 data/probes/
+data/fingerprints.json
 .shimmersense_salt
 *.pcap
 *.pcapng
