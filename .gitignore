@@ -235,7 +235,6 @@ android/local.properties
 data/raw/
 data/sessions/
 data/probes/
-data/muon_runs/
 data/fingerprints.json
 data/map3d_scans.json
 data/*.html
